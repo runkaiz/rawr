@@ -486,6 +486,9 @@ struct NodeGraphView: View {
             rollFrameName: selectedRollFrame(node),
             onCustomAction: { action, value in
                 if let index = nodes.firstIndex(where: { $0.id == node.id }) {
+                    if action == "applyFilmPreset", let preset = value as? FilmPreset {
+                        nodes[index].apply(preset)
+                    }
                     if action == "setAutoCrop", let crop = value as? AutoCropSettings { nodes[index].autoCrop = crop }
                     if action == "setHealSpots", let spots = value as? [HealSpot] { nodes[index].healSpots = spots }
                     if action == "setInfrared" {
