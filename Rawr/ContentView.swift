@@ -128,6 +128,23 @@ struct EditorView: View {
                         ),
                         selectedNodeType: $selectedNodeType,
                         thumbnails: thumbnails,
+                        cropResults: rawrKit.cropResults,
+                        negativeStatistics: rawrKit.negativeStatistics,
+                        onMeasureRoll: { nodeID in
+                            guard let graph = document.flowDocument?.nodeGraph else { return }
+                            Task { @MainActor in
+                                guard let baseline = await rawrKit.measureRoll(graph, nodeID: nodeID),
+                                      let current = document.flowDocument?.nodeGraph,
+                                      current.connections == graph.connections,
+                                      current.nodes == graph.nodes,
+                                      let index = current.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+                                var nodes = current.nodes
+                                nodes[index].rollBaseline = baseline
+                                var updated = document
+                                try? updated.updateNodeGraph(nodes: nodes, connections: current.connections)
+                                document = updated
+                            }
+                        },
                         onInputNodeDeleted: {
                             // Clear all cached images and folder scans when input node is deleted
                             rawrKit.clearSourceImageCache()
@@ -242,6 +259,13 @@ struct PreviewSectionView: View {
         return nodeGraph.connections.contains(where: { $0.toNodeId == previewNode.id })
     }
 
+    /// Where the result sits in the original, so both sides of the comparison line up
+    private var appliedCrop: CropGeometry {
+        guard let steps = document.flowDocument?.nodeGraph.stepNumbers else { return CropGeometry() }
+        let crops = rawrKit.cropResults.filter { steps[$0.key] != nil }
+        return crops.count == 1 ? crops.first!.value.applied : CropGeometry()
+    }
+
     var isFolderInputMode: Bool {
         folderInputNode != nil
     }
@@ -253,7 +277,8 @@ struct PreviewSectionView: View {
             } else {
                 CompareView(
                     before: rawrKit.previewImage,
-                    after: isPreviewNodeConnected ? rawrKit.processedPreviewImage : nil
+                    after: isPreviewNodeConnected ? rawrKit.processedPreviewImage : nil,
+                    crop: appliedCrop
                 )
             }
         }
@@ -304,18 +329,9 @@ struct PreviewSectionView: View {
             rawrKit.clearSourceImageCache()
             loadImageOrExecuteGraph()
         }
-        .task(id: folderInputNode?.parameters["selectedIndex"]) {
-            // Re-execute when selected image index changes
-            loadImageOrExecuteGraph()
-        }
-        .task(id: document.flowDocument?.nodeGraph.nodes.count) {
-            loadImageOrExecuteGraph()
-        }
-        .task(id: document.flowDocument?.nodeGraph.connections) {
-            loadImageOrExecuteGraph()
-        }
-        .task(id: document.flowDocument?.nodeGraph.nodes.hashValue) {
-            // Re-execute when any node parameters change (uses Equatable conformance)
+        .task(id: document.flowDocument?.nodeGraph.processingRevision) {
+            // Rendering follows image settings and wiring; moving a canvas node
+            // only updates its layout and does not submit another GPU frame.
             loadImageOrExecuteGraph()
         }
     }
@@ -486,8 +502,8 @@ struct PreviewSectionView: View {
         }
 
         Task {
-            let success = await rawrKit.executeGraph(nodeGraph)
-            if !success {
+            let result = await rawrKit.executeInteractivePreview(nodeGraph)
+            if case .failed = result {
                 rawrKit.log("Graph execution failed", level: .error)
                 rawrKit.clearProcessedPreview()
             }
@@ -501,6 +517,7 @@ struct PreviewSectionView: View {
 struct CompareView: View {
     let before: CGImage?
     let after: CGImage?
+    var crop = CropGeometry()
 
     @State private var split: CGFloat = 0.5
 
@@ -513,7 +530,7 @@ struct CompareView: View {
                     photo(image, size)
 
                     if let before, after != nil {
-                        photo(before, size)
+                        cropped(before, size)
                             .mask(alignment: .leading) {
                                 Rectangle().frame(width: size.width * split)
                             }
@@ -542,6 +559,16 @@ struct CompareView: View {
             .resizable()
             .interpolation(.high)
             .frame(width: size.width, height: size.height)
+    }
+
+    /// The original, moved and turned so the cropped area fills the frame
+    private func cropped(_ image: CGImage, _ size: CGSize) -> some View {
+        let full = CGSize(width: size.width / crop.width, height: size.height / crop.height)
+        return photo(image, full)
+            .offset(x: (0.5 - crop.centerX) * full.width, y: (0.5 - crop.centerY) * full.height)
+            .rotationEffect(.degrees(-crop.degrees))
+            .frame(width: size.width, height: size.height)
+            .clipped()
     }
 
     private func divider(_ size: CGSize) -> some View {

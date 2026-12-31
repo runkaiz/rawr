@@ -6,6 +6,8 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public class RawrKit: ObservableObject {
+    @Published var cropResults: [UUID: AutoCropResult] = [:]
+    @Published var negativeStatistics: [UUID: NegativeMeteringResult] = [:]
     @Published public var isProcessing = false
     @Published public var logs: [LogEntry] = []
     @Published public var performance: PerformanceMetrics = PerformanceMetrics()
@@ -25,8 +27,10 @@ public class RawrKit: ObservableObject {
 
     // Graph execution
     private var graphExecutor: GraphExecutor?
-    private var executionTask: Task<Void, Never>?
-    private var pendingNodeGraph: NodeGraph?
+    var processingContext: ProcessingContext?
+    @MainActor private var operationTask: Task<Void, Never>?
+    @MainActor private var previewGeneration: UInt64 = 0
+    @MainActor private var operations: [(operation: @MainActor () async -> Bool, completion: CheckedContinuation<Bool, Never>)] = []
 
     // Internal storage for full resolution images (legacy support)
     private var currentImage: CGImage?
@@ -35,12 +39,18 @@ public class RawrKit: ObservableObject {
     // Source image cache to avoid reloading
     private var cachedSourceImage: CGImage?
     private var cachedSourceURL: URL?
+    private var negativeSourceTexture: MTLTexture?
+    private var negativeSourceCache: (key: SourceIdentity, image: ImageData)?
+    private var legacyTextureCache: (key: SourceIdentity, limit: CGFloat?, image: ImageData)?
+    private var beforePreviewKey: (texture: ObjectIdentifier, limit: CGFloat)?
 
-    public init() {
-        self.device = MTLCreateSystemDefaultDevice()
+    public convenience init() { self.init(sharedResources: nil) }
+
+    init(sharedResources: MetalResources?, trace: PipelineTrace = PipelineTrace()) {
+        self.device = sharedResources?.device ?? MTLCreateSystemDefaultDevice()
 
         if let device = device {
-            self.ciContext = CIContext(mtlDevice: device)
+            self.ciContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
             self.commandQueue = device.makeCommandQueue()
 
             // Initialize graph executor
@@ -49,8 +59,9 @@ public class RawrKit: ObservableObject {
                     device: device,
                     commandQueue: commandQueue,
                     ciContext: self.ciContext,
-                    logger: nil
+                    logger: nil, resources: sharedResources ?? MetalResources(device: device), trace: trace
                 )
+                self.processingContext = context
                 self.graphExecutor = GraphExecutor(context: context)
                 // Set logger reference after initialization
                 context.logger = self
@@ -67,6 +78,7 @@ public class RawrKit: ObservableObject {
         let entry = LogEntry(message: message, level: level, timestamp: Date())
         DispatchQueue.main.async {
             self.logs.append(entry)
+            if self.logs.count > 500 { self.logs.removeFirst(self.logs.count - 500) }
         }
     }
 
@@ -158,80 +170,16 @@ public class RawrKit: ObservableObject {
             }
         }
 
-        // Try to load the file data directly first
         do {
-            let imageData = try Data(contentsOf: url)
-            log("Loaded file data: \(imageData.count) bytes")
-
-            // Create image source from data instead of URL
-            guard let imageSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
-                log("Failed to create image source from data", level: .error)
-                return false
-            }
-
-            // Check for orientation metadata
-            let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any]
-            let orientation = properties?[kCGImagePropertyOrientation] as? UInt32 ?? CGImagePropertyOrientation.up.rawValue
-            log("Image orientation from metadata: \(orientation)")
-
-            let options: [CFString: Any] = [
-                kCGImageSourceShouldAllowFloat: true,
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceCreateThumbnailFromImageAlways: false
-            ]
-
-            guard let rawCGImage = CGImageSourceCreateImageAtIndex(imageSource, 0, options as CFDictionary) else {
-                log("Failed to create CGImage from source", level: .error)
-
-                // Try using Core Image for RAW files - load from data instead of URL
-                guard let ciImage = CIImage(data: imageData, options: [.applyOrientationProperty: true]) else {
-                    log("Failed to create CIImage from data", level: .error)
-                    return false
-                }
-
-                log("Loaded as CIImage with orientation, converting to CGImage")
-                // CIImage should have orientation baked in with applyOrientationProperty
-                if let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) {
-                    await MainActor.run {
-                        self.currentImage = cgImage
-                        self.previewImage = self.createPreview(from: cgImage)
-                    }
-                    log("Successfully loaded RAW file via CIImage: \(cgImage.width)x\(cgImage.height) pixels")
-                    return true
-                } else {
-                    log("Failed to create CGImage from CIImage", level: .error)
-                    return false
-                }
-            }
-
-            // Apply orientation correction to the loaded CGImage
-            let cgImage: CGImage
-            if orientation != CGImagePropertyOrientation.up.rawValue {
-                log("Applying orientation correction")
-                // Convert CGImage to CIImage, apply orientation, then back to CGImage
-                let ciImage = CIImage(cgImage: rawCGImage)
-                let orientedCIImage = ciImage.oriented(forExifOrientation: Int32(orientation))
-
-                if let correctedCGImage = ciContext.createCGImage(orientedCIImage, from: orientedCIImage.extent) {
-                    cgImage = correctedCGImage
-                } else {
-                    log("Failed to apply orientation correction, using original", level: .warning)
-                    cgImage = rawCGImage
-                }
-            } else {
-                cgImage = rawCGImage
-            }
-
+            let image = try ImageDecoder(context: ciContext).decode(url: url, allowDownscale: !isFullResolutionMode)
             await MainActor.run {
-                self.currentImage = cgImage
-                self.previewImage = self.createPreview(from: cgImage)
+                self.currentImage = image
+                self.previewImage = self.createPreview(from: image)
             }
-
-            log("Successfully loaded RAW file: \(cgImage.width)x\(cgImage.height) pixels")
+            log("Successfully loaded image: \(image.width)x\(image.height) pixels")
             return true
-
         } catch {
-            log("Failed to read file: \(error.localizedDescription)", level: .error)
+            log("Failed to load image: \(error.localizedDescription)", level: .error)
             return false
         }
     }
@@ -293,92 +241,83 @@ public class RawrKit: ObservableObject {
 
     // MARK: - Graph Execution API
 
-    /// Execute the node graph and update preview images
-    /// This is the main entry point for processing images through the node graph
+    /// Returns the result of this request after processing and preview publication.
+    /// Preview and export requests share a FIFO so resolution/cache state cannot overlap.
+    @MainActor
     public func executeGraph(_ nodeGraph: NodeGraph) async -> Bool {
-        // Queue the execution request
-        pendingNodeGraph = nodeGraph
-
-        // If there's already an execution running, it will pick up the pending graph
-        if executionTask != nil {
-            return true
-        }
-
-        // Start a new execution task
-        executionTask = Task { @MainActor in
-            await self.processGraphQueue()
-        }
-
-        return true
+        await enqueue { await self.executePreview(nodeGraph) }
     }
 
-    private func processGraphQueue() async {
+    public enum PreviewRequestResult { case rendered, superseded, failed }
+
+    /// Slider requests keep only the newest pending render. Explicit executeGraph
+    /// and export callers retain their FIFO completion/result contract.
+    @MainActor
+    public func executeInteractivePreview(_ nodeGraph: NodeGraph) async -> PreviewRequestResult {
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        let success = await enqueue {
+            guard generation == self.previewGeneration else { return false }
+            return await self.executePreview(nodeGraph)
+        }
+        if generation != previewGeneration { return .superseded }
+        return success ? .rendered : .failed
+    }
+
+    @MainActor
+    func enqueue(_ operation: @escaping @MainActor () async -> Bool) async -> Bool {
+        await withCheckedContinuation { completion in
+            operations.append((operation, completion))
+            guard operationTask == nil else { return }
+            operationTask = Task { @MainActor in
+                while !operations.isEmpty {
+                    let request = operations.removeFirst()
+                    isProcessing = true
+                    performance.startTime = Date()
+                    let success = await request.operation()
+                    negativeSourceTexture = nil
+                    performance.endTime = Date()
+                    isProcessing = false
+                    request.completion.resume(returning: success)
+                }
+                operationTask = nil
+            }
+        }
+    }
+
+    @MainActor
+    private func executePreview(_ graph: NodeGraph) async -> Bool {
         guard let executor = graphExecutor else {
             log("Graph executor not initialized (Metal device required)", level: .error)
-            executionTask = nil
-            return
+            return false
         }
-
-        while let nodeGraph = pendingNodeGraph {
-            // Clear pending before execution so new requests can queue
-            pendingNodeGraph = nil
-
-            await MainActor.run {
-                isProcessing = true
-                performance.startTime = Date()
-            }
-
-            log("Executing node graph...")
-
-            // Execute the graph on a background actor
-            let result = await Task.detached {
-                await executor.execute(nodeGraph: nodeGraph)
-            }.value
-
-            guard !result.isEmpty else {
-                log("No preview outputs generated", level: .warning)
-                let thumbnails = await executor.stepThumbnails(maxDimension: 480)
-                await MainActor.run {
-                    processedPreviewImage = nil
-                    nodeThumbnails = thumbnails
-                    isProcessing = false
-                    performance.endTime = Date()
-                }
-                continue
-            }
-
-            // Get the first preview node's output (we only allow one preview node)
-            if let (_, outputs) = result.first,
-               let outputData = outputs["Output"] {
-
-                // Create previews for display
-                let beforeImage = await getSourceImage(from: nodeGraph)
-                let afterImage = outputData.cgImage
-                let thumbnails = await executor.stepThumbnails(maxDimension: 480)
-
-                await MainActor.run {
-                    if let beforeImage = beforeImage {
-                        self.previewImage = self.createPreview(from: beforeImage)
-                    }
-                    if let afterImage = afterImage {
-                        self.processedPreviewImage = self.createPreview(from: afterImage)
-                    }
-                    self.nodeThumbnails = thumbnails
-                    isProcessing = false
-                    performance.endTime = Date()
-                }
-
-                log("Graph execution completed successfully")
-            } else {
-                log("Failed to extract preview output", level: .error)
-                await MainActor.run {
-                    isProcessing = false
-                    performance.endTime = Date()
-                }
+        let result = await executor.execute(nodeGraph: graph)
+        nodeThumbnails = await executor.stepThumbnails
+        guard let output = result.first?.value["Output"], let after = output.cgImage else {
+            processedPreviewImage = nil
+            log("No preview outputs generated", level: .warning)
+            return false
+        }
+        let beforeStart = ProcessInfo.processInfo.systemUptime
+        var reusedBefore = false
+        defer {
+            if let context = processingContext {
+                context.trace.record(reusedBefore ? "before-cache" : "before-preview", since: beforeStart,
+                    device: context.device, cached: reusedBefore)
             }
         }
-
-        executionTask = nil
+        if graph.nodes.contains(where: { $0.type == .negativeDevelop || $0.type == .dustRemoval || $0.type == .autoCrop }), let texture = negativeSourceTexture {
+            let identity = ObjectIdentifier(texture)
+            if beforePreviewKey?.texture != identity || beforePreviewKey?.limit != maxPreviewDimension || previewImage == nil {
+                previewImage = NegativeImageIO.boundaryImage(texture, context: processingContext?.linearCIContext ?? ciContext, maxDimension: maxPreviewDimension)
+                beforePreviewKey = (identity, maxPreviewDimension)
+            } else { reusedBefore = true }
+        } else if let before = await getSourceImage(from: graph) {
+            previewImage = createPreview(from: before)
+        }
+        processedPreviewImage = after
+        log("Graph execution completed successfully")
+        return true
     }
 
     /// Extract the source image from the graph's Image Input or Folder Input node
@@ -431,6 +370,50 @@ public class RawrKit: ObservableObject {
         log("Graph cache cleared")
     }
 
+    /// Native float decode or an explicitly bounded large-RAW working preview.
+    /// Full-resolution requests cannot reuse a downscaled source cache entry.
+    internal func loadNegativeSource(at url: URL, context: ProcessingContext) -> ImageData? {
+        let start = ProcessInfo.processInfo.systemUptime
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let key = try SourceIdentity(url)
+            if let cached = negativeSourceCache, cached.key == key,
+               !isFullResolutionMode || !cached.image.metadata.sourceWasDownscaled {
+                negativeSourceTexture = cached.image.texture
+                context.trace.record("source-cache", since: start, device: context.device, cached: true)
+                return cached.image
+            }
+            let image = try NegativeImageIO.load(url: url, context: context, allowDownscale: !isFullResolutionMode)
+            guard try SourceIdentity(url) == key else { return nil }
+            negativeSourceCache = (key, image)
+            negativeSourceTexture = image.texture
+            return image
+        } catch {
+            log("Negative input failed: \(error.localizedDescription)", level: .error)
+            return nil
+        }
+    }
+
+    internal func loadLegacySource(at url: URL) async -> ImageData? {
+        guard let context = processingContext else { return nil }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let key = try SourceIdentity(url)
+            let limit: CGFloat? = isFullResolutionMode ? nil : maxPreviewDimension
+            if let cached = legacyTextureCache, cached.key == key, cached.limit == limit { return cached.image }
+            guard let image = decodeSourceImage(at: url),
+                  let texture = MetalNodeProcessor(nodeType: .imageInput).createTexture(from: image, device: context.device) else { return nil }
+            var metadata = ImageMetadata(width: image.width, height: image.height, colorSpace: image.colorSpace)
+            metadata.sourceURL = url
+            let data = ImageData(texture: texture, cgImage: image, metadata: metadata)
+            legacyTextureCache = (key, limit, data)
+            setCachedSourceImage(image, for: url)
+            return data
+        } catch { return nil }
+    }
+
     // MARK: - Source Image Cache Management
 
     /// Get the cached source image for a given URL, or load it if not cached
@@ -451,60 +434,19 @@ public class RawrKit: ObservableObject {
             }
         }
 
+        guard let image = decodeSourceImage(at: url) else { return nil }
+        cachedSourceImage = image
+        cachedSourceURL = url
+        return image
+    }
+
+    /// The caller holds file or parent-folder security access.
+    internal func decodeSourceImage(at url: URL) -> CGImage? {
         do {
-            let imageData = try Data(contentsOf: url)
-            guard let imageSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
-                return nil
-            }
-
-            // Check for orientation metadata
-            let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any]
-            let orientation = properties?[kCGImagePropertyOrientation] as? UInt32 ?? CGImagePropertyOrientation.up.rawValue
-            log("Image orientation from metadata: \(orientation)")
-
-            let options: [CFString: Any] = [
-                kCGImageSourceShouldAllowFloat: true,
-                kCGImageSourceShouldCache: false
-            ]
-
-            guard let rawImage = CGImageSourceCreateImageAtIndex(imageSource, 0, options as CFDictionary) else {
-                return nil
-            }
-
-            // Apply orientation correction
-            let fullResImage: CGImage
-            if orientation != CGImagePropertyOrientation.up.rawValue {
-                log("Applying orientation correction")
-                let ciImage = CIImage(cgImage: rawImage)
-                let orientedCIImage = ciImage.oriented(forExifOrientation: Int32(orientation))
-
-                if let correctedImage = ciContext.createCGImage(orientedCIImage, from: orientedCIImage.extent) {
-                    fullResImage = correctedImage
-                } else {
-                    log("Failed to apply orientation correction, using original", level: .warning)
-                    fullResImage = rawImage
-                }
-            } else {
-                fullResImage = rawImage
-            }
-
-            // Scale to preview resolution unless in full resolution mode
-            let cgImage: CGImage
-            if isFullResolutionMode {
-                cgImage = fullResImage
-                log("Loaded full resolution image: \(cgImage.width)x\(cgImage.height)")
-            } else {
-                cgImage = scaleToPreviewResolution(fullResImage)
-                log("Loaded preview resolution image: \(cgImage.width)x\(cgImage.height) (scaled from \(fullResImage.width)x\(fullResImage.height))")
-            }
-
-            // Update cache
-            cachedSourceImage = cgImage
-            cachedSourceURL = url
-
-            return cgImage
+            let image = try ImageDecoder(context: ciContext).decode(url: url, allowDownscale: !isFullResolutionMode)
+            return isFullResolutionMode ? image : scaleToPreviewResolution(image)
         } catch {
-            log("Failed to load source image: \(error.localizedDescription)", level: .error)
+            log("Failed to decode \(url.lastPathComponent): \(error.localizedDescription)", level: .error)
             return nil
         }
     }
@@ -543,6 +485,12 @@ public class RawrKit: ObservableObject {
 
     /// Clear the source image cache (call when image URL changes)
     public func clearSourceImageCache() {
+        negativeSourceCache = nil
+        negativeSourceTexture = nil
+        legacyTextureCache = nil
+        beforePreviewKey = nil
+        negativeStatistics = [:]
+        cropResults = [:]
         cachedSourceImage = nil
         cachedSourceURL = nil
         log("Source image cache cleared")
@@ -584,7 +532,7 @@ public class RawrKit: ObservableObject {
             let contents = try fileManager.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles)
 
             // Filter for supported image types
-            let supportedExtensions = ["jpg", "jpeg", "png", "tiff", "tif", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "raw"]
+            let supportedExtensions = ImageDecoder.rawExtensions.union(["jpg", "jpeg", "png", "tiff", "tif"])
             let imageURLs = contents.filter { url in
                 let ext = url.pathExtension.lowercased()
                 return supportedExtensions.contains(ext)
@@ -638,60 +586,7 @@ public class RawrKit: ObservableObject {
 
         log("Loading image \(validIndex + 1) of \(imageURLs.count) from folder")
 
-        // Load the image while folder access is active
-        do {
-            let imageData = try Data(contentsOf: selectedImageURL)
-            guard let imageSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
-                log("Failed to create image source from data", level: .error)
-                return nil
-            }
-
-            // Check for orientation metadata
-            let properties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [CFString: Any]
-            let orientation = properties?[kCGImagePropertyOrientation] as? UInt32 ?? CGImagePropertyOrientation.up.rawValue
-
-            let options: [CFString: Any] = [
-                kCGImageSourceShouldAllowFloat: true,
-                kCGImageSourceShouldCache: false
-            ]
-
-            guard let rawImage = CGImageSourceCreateImageAtIndex(imageSource, 0, options as CFDictionary) else {
-                log("Failed to create CGImage from source", level: .error)
-                return nil
-            }
-
-            // Apply orientation correction if needed
-            let orientedImage: CGImage
-            if orientation != CGImagePropertyOrientation.up.rawValue {
-                log("Applying orientation correction")
-                let ciImage = CIImage(cgImage: rawImage)
-                let orientedCIImage = ciImage.oriented(forExifOrientation: Int32(orientation))
-
-                if let correctedImage = ciContext.createCGImage(orientedCIImage, from: orientedCIImage.extent) {
-                    orientedImage = correctedImage
-                } else {
-                    log("Failed to apply orientation correction, using original", level: .warning)
-                    orientedImage = rawImage
-                }
-            } else {
-                orientedImage = rawImage
-            }
-
-            // Scale to preview resolution unless in full resolution mode
-            let finalImage: CGImage
-            if isFullResolutionMode {
-                finalImage = orientedImage
-                log("Loaded full resolution image from folder: \(finalImage.width)x\(finalImage.height)")
-            } else {
-                finalImage = scaleToPreviewResolution(orientedImage)
-                log("Loaded preview resolution image from folder: \(finalImage.width)x\(finalImage.height) (scaled from \(orientedImage.width)x\(orientedImage.height))")
-            }
-
-            return finalImage
-        } catch {
-            log("Failed to load image from folder: \(error.localizedDescription)", level: .error)
-            return nil
-        }
+        return decodeSourceImage(at: selectedImageURL)
     }
 
     // MARK: - Export
@@ -702,29 +597,27 @@ public class RawrKit: ObservableObject {
     ///   - to: The destination URL to save the image
     ///   - format: The image format to export (default: TIFF for lossless quality)
     /// - Returns: True if export succeeded, false otherwise
+    @MainActor
     public func exportImage(_ nodeGraph: NodeGraph, to url: URL, format: ExportFormat = .tiff) async -> Bool {
-        await MainActor.run {
-            isProcessing = true
-            performance.startTime = Date()
-        }
+        await enqueue { await self.exportSingle(nodeGraph, to: url, format: format) }
+    }
 
-        defer {
-            Task { @MainActor in
-                isProcessing = false
-                performance.endTime = Date()
-            }
-        }
-
+    @MainActor
+    private func exportSingle(_ nodeGraph: NodeGraph, to url: URL, format: ExportFormat) async -> Bool {
         log("Starting full resolution export to: \(url.lastPathComponent)")
 
         // Switch to full resolution mode
+        // Film sources and cleanup already run at native resolution in preview.
+        // Their file-identity checks remain active, so export can reuse those
+        // immutable GPU results. Legacy preview inputs still require a reload.
+        let nativeSources = nodeGraph.nodes.contains { $0.type == .negativeDevelop || $0.type == .dustRemoval || $0.type == .autoCrop }
         isFullResolutionMode = true
-        clearSourceImageCache() // Clear cache to force full-res reload
+        if !nativeSources { clearSourceImageCache() }
 
         defer {
             // Switch back to preview mode
             isFullResolutionMode = false
-            clearSourceImageCache() // Clear cache to reload preview resolution
+            if !nativeSources { clearSourceImageCache() }
         }
 
         // Execute graph at full resolution
@@ -733,8 +626,7 @@ public class RawrKit: ObservableObject {
             return false
         }
 
-        // Clear cache to ensure full resolution processing
-        await executor.clearCache()
+        if !nativeSources { await executor.clearCache() }
 
         let result = await Task.detached {
             await executor.execute(nodeGraph: nodeGraph)
@@ -747,16 +639,15 @@ public class RawrKit: ObservableObject {
 
         // Get the processed image
         guard let (_, outputs) = result.first,
-              let outputData = outputs["Output"],
-              let finalImage = outputData.cgImage else {
+              let outputData = outputs["Output"] else {
             log("Failed to extract processed image for export", level: .error)
             return false
         }
 
-        log("Processed image at full resolution: \(finalImage.width)x\(finalImage.height)")
+        log("Processed image at full resolution: \(outputData.texture.width)x\(outputData.texture.height)")
 
         // Save the image
-        return await saveImage(finalImage, to: url, format: format)
+        return await saveOutput(outputData, to: url, format: format)
     }
 
     /// Export all images from a folder input node (batch export)
@@ -765,19 +656,17 @@ public class RawrKit: ObservableObject {
     ///   - outputFolder: The destination folder to save all processed images
     ///   - format: The image format to export (default: TIFF for lossless quality)
     /// - Returns: True if all exports succeeded, false if any failed
+    @MainActor
     public func exportFolderBatch(_ nodeGraph: NodeGraph, to outputFolder: URL, format: ExportFormat = .tiff) async -> Bool {
-        await MainActor.run {
-            isProcessing = true
-            performance.startTime = Date()
-        }
+        await enqueue { await self.exportBatch(nodeGraph, to: outputFolder, format: format) }
+    }
 
-        defer {
-            Task { @MainActor in
-                isProcessing = false
-                performance.endTime = Date()
-            }
+    @MainActor
+    private func exportBatch(_ nodeGraph: NodeGraph, to outputFolder: URL, format: ExportFormat) async -> Bool {
+        if let error = nodeGraph.validationError() {
+            log(error, level: .error)
+            return false
         }
-
         // Find the folder input node
         guard let folderInputNode = nodeGraph.nodes.first(where: { $0.type == .folderInput }) else {
             log("No folder input node found in graph", level: .error)
@@ -797,6 +686,13 @@ public class RawrKit: ObservableObject {
             return false
         }
 
+        let gotFolderAccess = folder.startAccessingSecurityScopedResource()
+        let gotOutputAccess = outputFolder.startAccessingSecurityScopedResource()
+        defer {
+            if gotFolderAccess { folder.stopAccessingSecurityScopedResource() }
+            if gotOutputAccess { outputFolder.stopAccessingSecurityScopedResource() }
+        }
+        clearFolderCache()
         // Scan folder for images
         guard let imageURLs = await scanFolderForImages(folderURL: folder) else {
             log("Failed to scan folder for batch export", level: .error)
@@ -808,78 +704,136 @@ public class RawrKit: ObservableObject {
             return false
         }
 
+        for node in nodeGraph.nodes where node.type == .negativeDevelop {
+            if let roll = node.rollBaseline {
+                guard roll.isSupported, roll.frames.count == imageURLs.count,
+                      imageURLs.allSatisfy({ roll.parameters(for: $0, node: node.parameters) != nil }) else {
+                    log("Roll folder changed or baseline is unsupported; measure again before batch export", level: .error)
+                    return false
+                }
+            }
+        }
         log("Starting batch export of \(imageURLs.count) images to: \(outputFolder.lastPathComponent)")
 
         // Switch to full resolution mode
         isFullResolutionMode = true
         clearSourceImageCache()
+        await graphExecutor?.clearCache()
 
         defer {
             isFullResolutionMode = false
             clearSourceImageCache()
         }
 
-        guard let executor = graphExecutor else {
-            log("Graph executor not initialized", level: .error)
+
+        let destinations: [URL]
+        do {
+            destinations = try BatchDestinations.plan(inputs: imageURLs, folder: outputFolder, extension: format.fileExtension)
+        } catch {
+            log("Failed to plan batch destinations: \(error.localizedDescription)", level: .error)
             return false
         }
 
-        var successCount = 0
-        var failCount = 0
-
-        // Process each image
-        for (index, imageURL) in imageURLs.enumerated() {
-            log("Processing image \(index + 1)/\(imageURLs.count): \(imageURL.lastPathComponent)")
-
-            // Create a modified graph with the current image index
-            var modifiedGraph = nodeGraph
-            if let nodeIndex = modifiedGraph.nodes.firstIndex(where: { $0.id == folderInputNode.id }) {
-                modifiedGraph.nodes[nodeIndex].parameters["selectedIndex"] = Double(index)
+        guard let executorDevice = processingContext?.device else { return false }
+        let workers = BatchMemoryPolicy.workerCount(urls: imageURLs, graph: nodeGraph, device: executorDevice)
+        log("Batch workers: \(workers) (memory bounded)")
+        // Each worker streams one frame, exports it, then drops its source/cache.
+        // Only pipeline states and the bounded idle resource pool are shared.
+        let results = await withTaskGroup(of: (Int, Int).self) { group in
+            for workerIndex in 0..<workers {
+                group.addTask {
+                    let worker = RawrKit(sharedResources: self.processingContext?.resources,
+                        trace: self.processingContext?.trace ?? PipelineTrace())
+                    worker.isFullResolutionMode = true
+                    var passed = 0, failed = 0
+                    for index in stride(from: workerIndex, to: imageURLs.count, by: workers) {
+                        if Task.isCancelled { failed += 1; continue }
+                        var graph = nodeGraph
+                        if let n = graph.nodes.firstIndex(where: { $0.id == folderInputNode.id }) {
+                            graph.nodes[n].type = .imageInput
+                            graph.nodes[n].imageURL = imageURLs[index]
+                            graph.nodes[n].imageBookmark = nil
+                            graph.nodes[n].parameters = [:]
+                        }
+                        worker.clearSourceImageCache()
+                        if let result = await worker.graphExecutor?.execute(nodeGraph: graph),
+                           let output = result.first?.value["Output"],
+                           await worker.saveOutput(output, to: destinations[index], format: format, replaceExisting: false) {
+                            passed += 1
+                        } else { failed += 1 }
+                    }
+                    worker.clearSourceImageCache()
+                    return (passed, failed)
+                }
             }
-
-            // Clear cache for this image
-            await executor.clearCache()
-            clearSourceImageCache()
-
-            // Execute graph at full resolution
-            let result = await Task.detached {
-                await executor.execute(nodeGraph: modifiedGraph)
-            }.value
-
-            guard !result.isEmpty else {
-                log("No output generated for image \(index + 1)", level: .error)
-                failCount += 1
-                continue
-            }
-
-            // Get the processed image
-            guard let (_, outputs) = result.first,
-                  let outputData = outputs["Output"],
-                  let finalImage = outputData.cgImage else {
-                log("Failed to extract processed image for image \(index + 1)", level: .error)
-                failCount += 1
-                continue
-            }
-
-            // Generate output filename: original_name_processed.extension
-            let baseName = imageURL.deletingPathExtension().lastPathComponent
-            let outputFilename = "\(baseName)_processed.\(format.fileExtension)"
-            let outputURL = outputFolder.appendingPathComponent(outputFilename)
-
-            // Save the image
-            if await saveImage(finalImage, to: outputURL, format: format) {
-                successCount += 1
-            } else {
-                failCount += 1
-            }
+            var total = (0, 0)
+            for await result in group { total.0 += result.0; total.1 += result.1 }
+            return total
         }
+        let successCount = results.0
+        let failCount = results.1
 
         log("Batch export completed: \(successCount) succeeded, \(failCount) failed")
         return failCount == 0
     }
 
-    private func saveImage(_ image: CGImage, to url: URL, format: ExportFormat) async -> Bool {
-        let destination = CGImageDestinationCreateWithURL(url as CFURL, format.utType.identifier as CFString, 1, nil)
+    private func saveOutput(_ output: ImageData, to url: URL, format: ExportFormat, replaceExisting: Bool = true) async -> Bool {
+        defer { withExtendedLifetime(output) {} }
+        if let image = output.cgImage { return await saveImage(image, to: url, format: format, replaceExisting: replaceExisting) }
+        guard let context = processingContext,
+              let image = CIImage(mtlTexture: output.texture, options: [.colorSpace: NegativeImageIO.colorSpace]) else { return false }
+        let start = ProcessInfo.processInfo.systemUptime
+        defer { context.trace.record("export", since: start, device: context.device) }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".rawr-\(UUID()).tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let colorSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
+        do {
+            // Render only at the terminal encoding boundary, without an eager
+            // full-frame Swift array or CPU bitmap in the processing graph.
+            switch format {
+            case .tiff:
+                // A deferred provider keeps the texture on GPU until ImageIO
+                // requests pixels. ImageIO also exposes TIFF compression,
+                // unlike Core Image's TIFF file writer on the current SDK.
+                guard let provider = context.linearCIContext.createCGImage(image, from: image.extent,
+                    format: output.metadata.legacyFloatOutput ? .RGBAh : .RGBA16,
+                    colorSpace: output.metadata.legacyFloatOutput ? NegativeImageIO.colorSpace : colorSpace,
+                    deferred: true) else { return false }
+                return await saveImage(provider, to: url, format: format,
+                    replaceExisting: replaceExisting, recordTiming: false)
+            case .png:
+                try context.linearCIContext.writePNGRepresentation(of: image, to: temporary, format: .RGBA16, colorSpace: colorSpace, options: [:])
+            case .jpeg(let quality):
+                try context.linearCIContext.writeJPEGRepresentation(of: image, to: temporary, colorSpace: colorSpace,
+                    options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
+            }
+            try installExport(temporary, to: url, replaceExisting: replaceExisting)
+            return true
+        } catch {
+            log("Export failed: \(error.localizedDescription)", level: .error)
+            return false
+        }
+    }
+
+    private func installExport(_ temporary: URL, to url: URL, replaceExisting: Bool) throws {
+        if replaceExisting {
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
+            } else {
+                try FileManager.default.moveItem(at: temporary, to: url)
+            }
+        } else {
+            try BatchDestinations.install(temporary: temporary, destination: url)
+        }
+    }
+
+    private func saveImage(_ image: CGImage, to url: URL, format: ExportFormat,
+                           replaceExisting: Bool = true, recordTiming: Bool = true) async -> Bool {
+        let stageStart = ProcessInfo.processInfo.systemUptime
+        defer { if recordTiming, let device { processingContext?.trace.record("export", since: stageStart, device: device) } }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".rawr-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let destination = CGImageDestinationCreateWithURL(temporary as CFURL, format.utType.identifier as CFString, 1, nil)
         guard let destination = destination else {
             log("Failed to create image destination", level: .error)
             return false
@@ -890,7 +844,7 @@ public class RawrKit: ObservableObject {
 
         switch format {
         case .tiff:
-            properties[kCGImagePropertyTIFFCompression] = 1 // No compression for maximum quality
+            properties[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFCompression: 1]
         case .jpeg(let quality):
             properties[kCGImageDestinationLossyCompressionQuality] = quality
         case .png:
@@ -904,6 +858,12 @@ public class RawrKit: ObservableObject {
             return false
         }
 
+        do {
+            try installExport(temporary, to: url, replaceExisting: replaceExisting)
+        } catch {
+            log("Failed to install export: \(error.localizedDescription)", level: .error)
+            return false
+        }
         log("Successfully exported image to: \(url.lastPathComponent)")
         return true
     }

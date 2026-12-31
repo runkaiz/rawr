@@ -28,6 +28,10 @@ struct OutputDotPositionKey: PreferenceKey {
 
 struct NodeView: View {
     let node: NodeData
+    var cropResult: AutoCropResult? = nil
+    var negativeStatistics: NegativeMeteringResult? = nil
+    var rollFrameName: String? = nil
+    var onCustomAction: ((String, Any?) -> Void)? = nil
     let onConnectOutput: (String) -> Void
     /// Reports a wire being pulled from an output, in "nodeGraph" coordinates
     let onConnectDrag: (CGPoint) -> Void
@@ -51,7 +55,7 @@ struct NodeView: View {
     @State private var isDragging: Bool = false
     @State private var isHovered: Bool = false
 
-    static let width: CGFloat = 212
+    static let width: CGFloat = 236
     static let headerHeight: CGFloat = 32
     private var headerHeight: CGFloat { Self.headerHeight }
     /// Leaves a margin of film down each side
@@ -60,20 +64,25 @@ struct NodeView: View {
 
     private var color: Color { node.type.group.color }
 
+    private var uiContext: NodeUIContext {
+        var context = NodeUIContext(onParameterChange: onParameterChange, onImageSelect: onImageSelect, onCustomAction: onCustomAction)
+        context.cropResult = cropResult
+        context.negativeStatistics = negativeStatistics
+        context.rollFrameName = rollFrameName
+        return context
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
 
-            // Only nodes with a choice of inputs need them named.
-            if node.inputs.count > 1 {
-                ForEach(node.inputs, id: \.self) { input in
-                    Text(input)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(height: portRowHeight)
-                        .padding(.leading, 14)
-                }
+            // Only nodes with a choice of ports need them named.
+            HStack(alignment: .top) {
+                if node.inputs.count > 1 { portNames(node.inputs, alignment: .leading) }
+                Spacer(minLength: 0)
+                if node.outputs.count > 1 { portNames(node.outputs, alignment: .trailing) }
             }
+            .padding(.horizontal, 14)
 
             picture
 
@@ -81,10 +90,7 @@ struct NodeView: View {
             VStack(spacing: 10) {
                 NodeUIFactory.shared.buildUI(
                     for: node,
-                    context: NodeUIContext(
-                        onParameterChange: onParameterChange,
-                        onImageSelect: onImageSelect
-                    )
+                    context: uiContext
                 )
             }
             .tint(color)
@@ -107,6 +113,17 @@ struct NodeView: View {
         .contextMenu {
             Button("Delete", role: .destructive) {
                 onDelete()
+            }
+        }
+    }
+
+    private func portNames(_ names: [String], alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 0) {
+            ForEach(names, id: \.self) { name in
+                Text(name)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(height: portRowHeight)
             }
         }
     }
@@ -252,7 +269,7 @@ struct NodeView: View {
                     .accessibilityLabel(output)
             }
         }
-        .padding(.top, (headerHeight - portRowHeight) / 2)
+        .padding(.top, node.outputs.count > 1 ? headerHeight : (headerHeight - portRowHeight) / 2)
         .offset(x: portRowHeight / 2)
     }
 

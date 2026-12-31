@@ -8,6 +8,9 @@ struct NodeGraphView: View {
     @Binding var selectedNodeType: NodeType?
     /// The image as it leaves each node
     var thumbnails: [UUID: CGImage] = [:]
+    var cropResults: [UUID: AutoCropResult] = [:]
+    var negativeStatistics: [UUID: NegativeMeteringResult] = [:]
+    var onMeasureRoll: ((UUID) -> Void)? = nil
     var onInputNodeDeleted: (() -> Void)?
     @State private var connectingFrom: (nodeId: UUID, output: String)?
     @State private var currentMousePosition: CGPoint = .zero
@@ -466,10 +469,36 @@ struct NodeGraphView: View {
         return CGPoint(x: x, y: y)
     }
 
+    private func selectedRollFrame(_ node: NodeData) -> String? {
+        guard let roll = node.rollBaseline,
+              let source = RawrKit.rollMeasurementPath(NodeGraph(nodes:nodes,connections:connections),nodeID:node.id)?.first,
+              let index = source.parameters["selectedIndex"], index.isFinite,
+              index >= 0, index < Double(roll.frames.count) else { return nil }
+        return roll.frames[Int(index)].name
+    }
+
     @ViewBuilder
     private func nodeView(for node: NodeData, step: Int?) -> some View {
         NodeView(
             node: node,
+            cropResult: cropResults[node.id],
+            negativeStatistics: negativeStatistics[node.id],
+            rollFrameName: selectedRollFrame(node),
+            onCustomAction: { action, value in
+                if let index = nodes.firstIndex(where: { $0.id == node.id }) {
+                    if action == "setAutoCrop", let crop = value as? AutoCropSettings { nodes[index].autoCrop = crop }
+                    if action == "setHealSpots", let spots = value as? [HealSpot] { nodes[index].healSpots = spots }
+                    if action == "setInfrared" {
+                        let url = value as? URL
+                        nodes[index].infraredURL = url
+                        nodes[index].infraredBookmark = url.flatMap { RawrKit.createSecurityBookmark(for: $0) }
+                    }
+                }
+                if action == "measureRoll" { onMeasureRoll?(node.id) }
+                if action == "setRoll", let index = nodes.firstIndex(where: { $0.id == node.id }) {
+                    nodes[index].rollBaseline = value as? RollBaseline
+                }
+            },
             onConnectOutput: { output in
                 connectingFrom = (node.id, output)
             },
@@ -531,6 +560,7 @@ struct NodeGraphView: View {
         )
         .onGeometryChange(for: CGSize.self) { $0.size } action: { nodeSizes[node.id] = $0 }
         .onDisappear { nodeSizes[node.id] = nil }
+        .environment(\.keepsGraphView, $hasMovedView)
         // Placed by the header, so nodes set side by side line up whatever their height
         .frame(height: NodeView.headerHeight, alignment: .top)
         .position(node.position)

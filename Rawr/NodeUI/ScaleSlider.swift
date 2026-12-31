@@ -47,6 +47,8 @@ struct ScaleSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
+                        // Without a width, mid-layout, any drag would read as the lowest value
+                        guard width > inset * 2 else { return }
                         isDragging = true
                         isFocused = true
                         let fraction = (drag.location.x - inset) / (width - inset * 2)

@@ -18,6 +18,7 @@ enum EditorTheme {
 /// What a node is for. Sorts the library and colors nodes and their wires.
 enum NodeGroup: String, CaseIterable {
     case input = "Input"
+    case cleanup = "Cleanup"
     case tone = "Tone"
     case detail = "Detail"
     case blend = "Blend"
@@ -26,6 +27,7 @@ enum NodeGroup: String, CaseIterable {
     var color: Color {
         switch self {
         case .input: return Color(white: 0.82)
+        case .cleanup: return Color(red: 0.6, green: 0.76, blue: 0.38)
         case .tone: return Color(red: 0.93, green: 0.67, blue: 0.24)
         case .detail: return Color(red: 0.38, green: 0.73, blue: 0.68)
         case .blend: return Color(red: 0.66, green: 0.6, blue: 0.93)
@@ -42,7 +44,8 @@ extension NodeType {
     var group: NodeGroup {
         switch self {
         case .imageInput, .folderInput: return .input
-        case .inversion, .exposure, .gamma: return .tone
+        case .autoCrop, .dustRemoval: return .cleanup
+        case .inversion, .negativeDevelop, .exposure, .gamma: return .tone
         case .denoise, .sharpening: return .detail
         case .combination: return .blend
         case .preview: return .output

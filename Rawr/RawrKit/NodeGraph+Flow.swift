@@ -54,18 +54,14 @@ public enum StarterFlow: String, CaseIterable, Identifiable {
 
     public var steps: [NodeType] {
         switch self {
-        case .filmNegative: return [.imageInput, .inversion, .exposure, .gamma, .preview]
+        case .filmNegative: return [.imageInput, .autoCrop, .negativeDevelop, .preview]
         case .digitalRAW: return [.imageInput, .exposure, .denoise, .sharpening, .preview]
         }
     }
 
     public func makeGraph(spacing: CGFloat) -> NodeGraph {
-        var nodes = steps.enumerated().map { index, type in
+        let nodes = steps.enumerated().map { index, type in
             NodeData(type: type, position: CGPoint(x: CGFloat(index) * spacing, y: 0))
-        }
-        // Start neutral so the first picture shows only what the photographer asked for
-        for index in nodes.indices where nodes[index].type == .gamma {
-            nodes[index].parameters["gamma"] = 1.0
         }
         let connections = zip(nodes, nodes.dropFirst()).map { from, to in
             Connection(fromNodeId: from.id, fromOutput: from.outputs[0], toNodeId: to.id, toInput: to.inputs[0])
