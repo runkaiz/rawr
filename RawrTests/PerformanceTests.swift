@@ -376,7 +376,8 @@ struct PerformanceTests {
         var source = NodeData(type: .imageInput, position: .zero)
         source.imageURL = url
         var exposure = NodeData(type: .exposure, position: .zero)
-        exposure.parameters["stops"] = negative ? 2 : 1
+        // The negative develops to 0.5^2.2, so 3.2 stops bring it to 2, above display white
+        exposure.parameters["stops"] = negative ? 3.2 : 1
         let preview = NodeData(type: .preview, position: .zero)
         var nodes = [source]
         if negative {

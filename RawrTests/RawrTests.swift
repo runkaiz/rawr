@@ -261,20 +261,32 @@ struct RawrTests {
         #expect(image.width == 256)
     }
 
+    @Test func `Every step keeps a small picture after its texture is released`() async throws {
+        let kit = RawrKit()
+        let flow = graph(try fixture())
+        #expect(await kit.executeGraph(flow))
+        #expect(Set(kit.nodeThumbnails.keys) == Set(flow.nodes.map(\.id)))
+        #expect(kit.nodeThumbnails.values.allSatisfy { max($0.width, $0.height) <= 480 })
+    }
+
+    @Test(arguments: StarterFlow.allCases) func `Starter flows run from input to preview`(_ starter: StarterFlow) async throws {
+        var flow = starter.makeGraph(spacing: 260)
+        #expect(flow.validationError() == nil)
+        #expect(flow.stepNumbers.count == flow.nodes.count)
+        flow.nodes[0].imageURL = try fixture()
+        let kit = RawrKit()
+        #expect(await kit.executeGraph(flow))
+        #expect(kit.nodeThumbnails.count == flow.nodes.count)
+    }
+
     @Test func `Render the affected preview panel headlessly`() async throws {
         let kit = RawrKit()
         let flow = graph(try fixture())
         #expect(await kit.executeGraph(flow))
-        var document = RawrDocument()
-        document.flowDocument = FlowDocument(version: "1.0", sourceFile: nil, metadata: DocumentMetadata(), nodeGraph: flow)
-        let panel = PreviewSectionView(document: .constant(document), showExportDialog: .constant(false),
-            exportFormat: .constant(.tiff), rawrKit: kit)
-        // ImageRenderer cannot flatten AppKit's HSplitView. Render its real SwiftUI
-        // pane contents in a fixed layout without opening an application window.
+        // Render the stage and logs in a fixed layout without opening an application window.
         let view = HStack(spacing: 1) {
-            panel.beforePreviewView
-            panel.afterPreviewView
-            panel.logsView
+            CompareView(before: kit.previewImage, after: kit.processedPreviewImage)
+            LogsView(rawrKit: kit)
         }.frame(width: 1100, height: 300)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2

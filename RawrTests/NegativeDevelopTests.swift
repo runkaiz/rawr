@@ -25,12 +25,12 @@ struct NegativeDevelopTests {
         let ratio = min(1, max(0.000001, sample / p["base" + channel]!))
         let d = -log10(ratio)
         var x = min(1, max(0, (d - p["low" + channel]!) / (p["high" + channel]! - p["low" + channel]!)))
-        x = min(1, max(0, x * pow(2, p["exposure"]!)))
+        x = min(1, max(0, x * pow(2, p["exposure"]! / 2.2)))
         x = min(1, max(0, 0.5 + p["contrast"]! * (x - 0.5)))
         let h01 = -2 * pow(x, 3) + 3 * pow(x, 2)
         let h10 = pow(x, 3) - 2 * pow(x, 2) + x
         let h11 = pow(x, 3) - pow(x, 2)
-        return h01 + h10 * (1 - p["toe"]!) + h11 * (1 - p["shoulder"]!)
+        return pow(min(1, max(0, h01 + h10 * (1 - p["toe"]!) + h11 * (1 - p["shoulder"]!))), 2.2)
     }
 
     private func develop(_ pixels: [SIMD4<Float>], parameters: [String: Double] = [:]) async throws -> [SIMD4<Float>] {
@@ -75,7 +75,7 @@ struct NegativeDevelopTests {
         let output = try await develop(pixels, parameters: parameters)
         var error = 0.0
         for (index, value) in output.enumerated() {
-            error = max(error, abs(Double(value.x) - Double(index) / 100))
+            error = max(error, abs(Double(value.x) - pow(Double(index) / 100, 2.2)))
             #expect(abs(value.x - value.y) < 1e-6)
             #expect(abs(value.x - value.z) < 1e-6)
             if index > 0 { #expect(value.x > output[index - 1].x) }
@@ -114,6 +114,17 @@ struct NegativeDevelopTests {
         Attachment.record("Float64 reference maximum absolute error: \(maxError); limit 1e-5", named: "float-reference-error")
     }
 
+    /// Film records the logarithm of light. A middle tone must come out near middle gray
+    /// on screen, not at the 74% that normalized density shows when read as linear light.
+    @Test func `Middle density prints as a middle tone and exposure moves it by whole stops`() async throws {
+        let middle = SIMD4<Float>(0.1, 0.1, 0.1, 1)
+        let normal = try await develop([middle])[0].x
+        let displayed = 1.055 * pow(Double(normal), 1 / 2.4) - 0.055
+        #expect(abs(displayed - 0.5) < 0.02)
+        let brighter = try await develop([middle], parameters: ["exposure": 1])[0].x
+        #expect(abs(brighter / normal - 2) < 0.001)
+    }
+
     @Test func `Zero clipped NaN infinity and alpha follow the finite policy`() async throws {
         let samples: [Float] = [0, -1, .nan, -.infinity, .infinity, 1, 2, 1e-12, 1e-6]
         let pixels = samples.map { SIMD4<Float>($0, $0, $0, 1) } + [
@@ -123,7 +134,7 @@ struct NegativeDevelopTests {
             #expect(abs(Double(output[i].x) - reference(samples[i], channel: "R", values: [:])) < 1e-5)
             #expect(output[i].w == 1)
         }
-        #expect(abs(output[samples.count].x - 0.25) < 1e-5)
+        #expect(abs(output[samples.count].x - 0.5 * pow(0.5, 2.2)) < 1e-5)
         #expect(output[samples.count + 1] == .zero)
         #expect(output[samples.count + 2] == .zero)
         #expect(output.allSatisfy { pixel in (0..<4).allSatisfy { pixel[$0].isFinite && pixel[$0] >= 0 && pixel[$0] <= 1 } })
@@ -271,17 +282,13 @@ struct NegativeDevelopTests {
         let flow = graph(input)
         let kit = RawrKit()
         try #require(await kit.executeGraph(flow))
-        var document = RawrDocument()
-        document.flowDocument = FlowDocument(version: "1.0", sourceFile: nil, metadata: DocumentMetadata(), nodeGraph: flow)
-        let panel = PreviewSectionView(document: .constant(document), showExportDialog: .constant(false), exportFormat: .constant(.tiff), rawrKit: kit)
         let node = flow.nodes[1]
         let view = HStack(alignment: .top, spacing: 16) {
             VStack {
                 Label("Negative Develop", systemImage: node.type.icon)
                 NegativeDevelopControls(parameters: node.parameters, onChange: { _ in })
             }.frame(width: 230).padding().background(.background)
-            panel.beforePreviewView.frame(width: 330, height: 300)
-            panel.afterPreviewView.frame(width: 330, height: 300)
+            CompareView(before: kit.previewImage, after: kit.processedPreviewImage).frame(width: 660, height: 300)
         }.padding().frame(width: 1030, height: 450)
         // Native numeric fields are AppKit-backed and cannot be flattened by
         // ImageRenderer. An offscreen hosting view captures them without opening

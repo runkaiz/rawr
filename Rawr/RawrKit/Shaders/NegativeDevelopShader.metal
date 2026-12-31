@@ -12,6 +12,11 @@ struct NegativeDevelopParameters {
 
 struct DevelopMeterResult { float4 base, low, high, offset, slope, quality; };
 
+// Normalized density follows the logarithm of scene light, so it is a tone as the
+// eye judges it, not linear light. Printing raises it to this power. Without it a
+// middle tone of 0.5 displays near 74% and the whole picture looks pale and flat.
+constant float printGamma = 2.2f;
+
 // Explicit float arithmetic throughout, including texture storage. No half mode.
 kernel void negativeDevelop(texture2d<float, access::read> input [[texture(0)]],
                             texture2d<float, access::write> output [[texture(1)]],
@@ -42,12 +47,13 @@ kernel void negativeDevelop(texture2d<float, access::read> input [[texture(0)]],
         float low = automatic.y ? meter.low[endpointChannel] : p.low[c];
         float high = automatic.y ? meter.high[endpointChannel] : p.high[c];
         float x = clamp((density - low) / (high - low), 0.0f, 1.0f);
-        x = clamp(x * precise::exp2(p.print.x), 0.0f, 1.0f);
+        // Exposure is in stops of printed light
+        x = clamp(x * precise::exp2(p.print.x / printGamma), 0.0f, 1.0f);
         x = clamp(0.5f + p.print.y * (x - 0.5f), 0.0f, 1.0f);
         // Endpoint-preserving cubic Hermite response. Its derivative is >= 0.5
         // for toe/shoulder in [0, .5], and it is identity when both are zero.
         float y = x + x * (1.0f - x) * (p.print.w * x - p.print.z * (1.0f - x));
-        positive[c] = clamp(y, 0.0f, 1.0f) * alpha;
+        positive[c] = precise::pow(clamp(y, 0.0f, 1.0f), printGamma) * alpha;
     }
     output.write(float4(positive, alpha), xy);
 }

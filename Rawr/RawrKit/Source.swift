@@ -14,6 +14,9 @@ public class RawrKit: ObservableObject {
     @Published public var previewImage: CGImage?
     @Published public var processedPreviewImage: CGImage?
 
+    /// The image as it leaves each node, for showing every step in the graph
+    @Published public var nodeThumbnails: [UUID: CGImage] = [:]
+
     private let device: MTLDevice?
     private let ciContext: CIContext
     private let commandQueue: MTLCommandQueue?
@@ -289,6 +292,7 @@ public class RawrKit: ObservableObject {
             return false
         }
         let result = await executor.execute(nodeGraph: graph)
+        nodeThumbnails = await executor.stepThumbnails
         guard let output = result.first?.value["Output"], let after = output.cgImage else {
             processedPreviewImage = nil
             log("No preview outputs generated", level: .warning)
@@ -496,6 +500,7 @@ public class RawrKit: ObservableObject {
     public func clearProcessedPreview() {
         Task { @MainActor in
             processedPreviewImage = nil
+            nodeThumbnails = [:]
         }
     }
 

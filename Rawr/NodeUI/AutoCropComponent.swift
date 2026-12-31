@@ -52,30 +52,22 @@ struct AutoCropControls: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             if let result {
                 Text("Confidence: \(Int(result.confidence * 100))%")
                     .foregroundStyle(result.accepted ? .primary : .secondary)
                 Text(detectionStatus)
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary)
                 CropOutline(geometry: geometry, sourceWidth: result.sourceWidth, sourceHeight: result.sourceHeight)
                     .frame(height: 100)
                 if !geometry.isValid(width: result.sourceWidth, height: result.sourceHeight) {
                     Text("Rectangle extends outside the scan").foregroundStyle(.red)
                 }
             } else {
-                Text("Connect a source and process to detect its frame.").font(.caption2)
+                Text("Connect a source and process to detect its frame.")
             }
             Text(mode)
                 .fontWeight(.medium)
-            Text("Center and size: % of source. Y from top.").font(.caption2).foregroundStyle(.secondary)
-            Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 5) {
-                GridRow { Text("Center X"); TextField("Center X", value: field(\.centerX), format: .number.precision(.fractionLength(2))) }
-                GridRow { Text("Center Y"); TextField("Center Y", value: field(\.centerY), format: .number.precision(.fractionLength(2))) }
-                GridRow { Text("Width"); TextField("Width", value: field(\.width), format: .number.precision(.fractionLength(2))) }
-                GridRow { Text("Height"); TextField("Height", value: field(\.height), format: .number.precision(.fractionLength(2))) }
-                GridRow { Text("Rotation °"); TextField("Rotation", value: field(\.degrees, percent: false), format: .number.precision(.fractionLength(2))) }
-            }.textFieldStyle(.roundedBorder)
             HStack {
                 Button("Detect again") {
                     var next = settings
@@ -100,9 +92,9 @@ struct AutoCropControls: View {
             })).disabled(result?.accepted != true)
             if settings.rollSize != nil {
                 Text(result?.source?.lastPathComponent ?? "Select a folder frame")
-                    .font(.caption2).lineLimit(1)
+                    .lineLimit(1)
                 Text("Center/rotation edits save an offset for this frame. Width/height affect the entire roll.")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary)
                 Button("Reset this frame offset") {
                     var next = settings
                     if let source = result?.source { next.frameOffsets.removeValue(forKey: source.standardizedFileURL.path) }
@@ -115,8 +107,20 @@ struct AutoCropControls: View {
                 onChange(next)
             }))
             Text(baseStatus)
-                .font(.caption2).foregroundStyle(.secondary)
-        }.font(.caption).padding(.horizontal, 12)
+                .foregroundStyle(.secondary)
+            NodeSection(title: "Position and size") {
+                Text("Center and size: % of source. Y from top.").foregroundStyle(.secondary)
+                HStack {
+                    NumberField(label: "Center X", value: field(\.centerX), digits: 2 ... 2)
+                    NumberField(label: "Center Y", value: field(\.centerY), digits: 2 ... 2)
+                }
+                HStack {
+                    NumberField(label: "Width", value: field(\.width), digits: 2 ... 2)
+                    NumberField(label: "Height", value: field(\.height), digits: 2 ... 2)
+                }
+                NumberField(label: "Rotation °", value: field(\.degrees, percent: false), digits: 2 ... 2)
+            }
+        }.nodeControls()
     }
 }
 
@@ -137,8 +141,8 @@ struct CropOutline: View {
             cropContext.translateBy(x: origin.x + geometry.centerX * w, y: origin.y + geometry.centerY * h)
             cropContext.rotate(by: .degrees(geometry.degrees))
             let crop = CGRect(x: -geometry.width * w / 2, y: -geometry.height * h / 2, width: geometry.width * w, height: geometry.height * h)
-            cropContext.fill(Path(crop), with: .color(.accentColor.opacity(0.15)))
-            cropContext.stroke(Path(crop), with: .color(.accentColor), lineWidth: 2)
+            cropContext.fill(Path(crop), with: .style(.tint.opacity(0.18)))
+            cropContext.stroke(Path(crop), with: .style(.tint), lineWidth: 2)
         }.accessibilityLabel("Crop rectangle within source scan")
     }
 }

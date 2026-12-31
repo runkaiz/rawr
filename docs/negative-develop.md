@@ -92,10 +92,16 @@ T = clamp(I / B, 1e-6, 1)
 D = -log10(T)
 D = (D - balanceOffset[c]) / balanceSlope[c]
 x = clamp((D - low[c]) / (high[c] - low[c]), 0, 1)
-x = clamp(x * 2^exposureEV, 0, 1)
+x = clamp(x * 2^(exposureEV / 2.2), 0, 1)
 x = clamp(0.5 + contrast * (x - 0.5), 0, 1)
 y = x + x*(1-x) * (shoulder*x - toe*(1-x))
+output = y^2.2
 ```
+
+Density follows the logarithm of scene light, so x and y are tones as the eye
+judges them. The final power prints them as linear light, which is what the
+working space and exported TIFF hold. A middle density therefore displays near
+middle gray, and one stop of exposure doubles unclipped linear output.
 
 Density increases toward positive white: the low density endpoint prints black,
 the high endpoint prints white. Manual per-layer normalization is independent. Automatic modes use the
@@ -106,7 +112,7 @@ migrate to defaults without replacing existing values.
 
 The cubic is an endpoint-preserving Hermite curve with slopes 1-toe and
 1-shoulder; for these bounds its derivative is at least .5. Both zero gives
-identity, preserving a neutral default. It does not model a particular paper.
+identity before the print power, preserving a neutral default. It does not model a particular paper.
 Equal normalized channel densities stay equal under every print setting.
 NaN, negative values and -Inf input become zero transmission; +Inf saturates
 at B; I>B clips to base. Zero/near-zero transmission floors at 1e-6 of B

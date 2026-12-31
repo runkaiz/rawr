@@ -9,7 +9,6 @@ struct RollBaselineControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("Roll consistency").font(.caption.bold())
             Button(baseline == nil ? "Measure folder roll" : "Measure roll again", action: onMeasure)
                 .help("Connect Folder Input, optionally through Dust Removal and Auto Crop. At least three reliable frames with film borders and density detail are required. Shared balance also needs neutral detail. Measurement replaces the baseline and frame edits.")
             if let baseline {
@@ -28,7 +27,7 @@ struct RollBaselineControls: View {
             } else {
                 Text("Measure one folder of film to share its base, endpoints and balance.").foregroundStyle(.secondary)
             }
-        }.font(.caption2).controlSize(.mini).padding(.horizontal, 12)
+        }.font(.caption).controlSize(.small)
     }
 }
 

@@ -5,11 +5,14 @@ struct NegativeDevelopComponent: NodeUIComponent {
         let optedOut = node.rollBaseline?.frames.first(where: { $0.name == context.rollFrameName })?.optOut == true
         let statistics = optedOut ? context.negativeStatistics : (node.rollBaseline?.displayStatistics(frame:context.negativeStatistics) ?? context.negativeStatistics)
         return VStack(alignment: .leading, spacing: 8) {
-            RollBaselineControls(baseline: node.rollBaseline, parameters: node.parameters, selectedName: context.rollFrameName,
-                onMeasure: { context.onCustomAction?("measureRoll", nil) },
-                onChange: { context.onCustomAction?("setRoll", $0) })
             NegativeDevelopControls(parameters: node.parameters, statistics: statistics,
                 onChange: context.onParameterChange)
+            NodeSection(title: "Roll consistency") {
+                RollBaselineControls(baseline: node.rollBaseline, parameters: node.parameters, selectedName: context.rollFrameName,
+                    onMeasure: { context.onCustomAction?("measureRoll", nil) },
+                    onChange: { context.onCustomAction?("setRoll", $0) })
+            }
+            .nodeControls()
         }
     }
 }
@@ -20,72 +23,80 @@ struct NegativeDevelopControls: View {
     let onChange: ([String: Double]) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
+            ScaleField("Exposure (EV)", value: binding("exposure"), in: -8 ... 8, step: 0.1, neutral: 0)
+            ScaleField("Contrast", value: binding("contrast"), in: 0.1 ... 4, step: 0.05, neutral: 1)
+            ScaleField("Toe", value: binding("toe"), in: 0 ... 0.5, step: 0.01, neutral: 0)
+            ScaleField("Shoulder", value: binding("shoulder"), in: 0 ... 0.5, step: 0.01, neutral: 0)
+
+            if NegativeDevelopParameters(parameters) == nil {
+                Text("Invalid calibration: check base, endpoints and balance.")
+                    .foregroundStyle(.red)
+            }
+
+            Text(statistics == nil ? "Connect a source to meter" : "Automatic, with confidence")
+                .foregroundStyle(.secondary)
             NegativeAutoControl(group: "Base", title: "Film base", confidence: statistics?.base.w,
                 parameters: parameters, statistics: statistics, onChange: onChange)
-            if let statistics {
-                Text("Auto RGB \(statistics.base.x, specifier: "%.4f") / \(statistics.base.y, specifier: "%.4f") / \(statistics.base.z, specifier: "%.4f")")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            HStack {
-                field("R", key: "baseR")
-                field("G", key: "baseG")
-                field("B", key: "baseB")
-            }.disabled(parameters["autoBase"] == 1)
             NegativeAutoControl(group: "Endpoints", title: "Density endpoints", confidence: statistics?.low.w,
                 parameters: parameters, statistics: statistics, onChange: onChange)
-            if let statistics {
-                Text("Auto \(statistics.low.y, specifier: "%.3f") → \(statistics.high.y, specifier: "%.3f") D")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            DisclosureGroup("Manual density endpoints") {
-                VStack(spacing: 4) {
-                    Text("Low → black · High → white").font(.caption2)
+            NegativeAutoControl(group: "Balance", title: "Neutral balance", confidence: statistics?.offset.w,
+                parameters: parameters, statistics: statistics, onChange: onChange)
+
+            NodeSection(title: "Manual calibration") {
+                Text("Film base").fontWeight(.medium)
+                if let statistics {
+                    measured("Auto RGB \(statistics.base.x, specifier: "%.4f") / \(statistics.base.y, specifier: "%.4f") / \(statistics.base.z, specifier: "%.4f")")
+                }
+                HStack {
+                    field("R", key: "baseR")
+                    field("G", key: "baseG")
+                    field("B", key: "baseB")
+                }.disabled(parameters["autoBase"] == 1)
+
+                Text("Density endpoints").fontWeight(.medium).padding(.top, 6)
+                if let statistics {
+                    measured("Auto \(statistics.low.y, specifier: "%.3f") → \(statistics.high.y, specifier: "%.3f") D")
+                }
+                Text("Low → black · High → white").foregroundStyle(.secondary)
+                VStack(spacing: 6) {
                     HStack { field("R low", key: "lowR"); field("R high", key: "highR") }
                     HStack { field("G low", key: "lowG"); field("G high", key: "highG") }
                     HStack { field("B low", key: "lowB"); field("B high", key: "highB") }
                 }.disabled(parameters["autoEndpoints"] == 1)
-            }.font(.caption2)
-            NegativeAutoControl(group: "Balance", title: "Neutral balance", confidence: statistics?.offset.w,
-                parameters: parameters, statistics: statistics, onChange: onChange)
-            if let statistics {
-                Text("Auto shift \(statistics.offset.x, specifier: "%.3f") / \(statistics.offset.y, specifier: "%.3f") / \(statistics.offset.z, specifier: "%.3f") D")
-                    .font(.caption2).foregroundStyle(.secondary)
-                Text("Auto slope \(statistics.slope.x, specifier: "%.3f") / \(statistics.slope.y, specifier: "%.3f") / \(statistics.slope.z, specifier: "%.3f")")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            DisclosureGroup("Manual neutral axis") {
-                VStack {
+
+                Text("Neutral balance").fontWeight(.medium).padding(.top, 6)
+                if let statistics {
+                    measured("Auto shift \(statistics.offset.x, specifier: "%.3f") / \(statistics.offset.y, specifier: "%.3f") / \(statistics.offset.z, specifier: "%.3f") D")
+                    measured("Auto slope \(statistics.slope.x, specifier: "%.3f") / \(statistics.slope.y, specifier: "%.3f") / \(statistics.slope.z, specifier: "%.3f")")
+                }
+                VStack(spacing: 6) {
                     HStack { field("R shift", key: "balanceR"); field("R slope", key: "slopeR") }
                     HStack { field("G shift", key: "balanceG"); field("G slope", key: "slopeG") }
                     HStack { field("B shift", key: "balanceB"); field("B slope", key: "slopeB") }
                 }.disabled(parameters["autoBalance"] == 1)
-            }.font(.caption2)
-            field("Exposure (EV)", key: "exposure")
-            field("Contrast", key: "contrast")
-            field("Toe (0–0.5)", key: "toe")
-            field("Shoulder (0–0.5)", key: "shoulder")
-            if NegativeDevelopParameters(parameters) == nil {
-                Text("Invalid calibration: check base, endpoints and balance.")
-                    .font(.caption2).foregroundStyle(.red)
             }
         }
-        .padding(.horizontal, 12)
+        .nodeControls()
+    }
+
+    private func measured(_ text: LocalizedStringKey) -> some View {
+        Text(text).monospacedDigit().foregroundStyle(.secondary)
+    }
+
+    private func binding(_ key: String) -> Binding<Double> {
+        Binding(
+            get: { parameters[key] ?? NegativeDevelopParameters.defaults[key]! },
+            set: { value in
+                var updated = parameters
+                updated[key] = value
+                onChange(updated)
+            }
+        )
     }
 
     private func field(_ label: LocalizedStringKey, key: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-            TextField(label, value: Binding(
-                get: { parameters[key] ?? NegativeDevelopParameters.defaults[key]! },
-                set: { value in
-                    var updated = parameters
-                    updated[key] = value
-                    onChange(updated)
-                }
-            ), format: .number.precision(.fractionLength(0...6)))
-            .textFieldStyle(.roundedBorder).controlSize(.mini).font(.caption2)
-        }
+        NumberField(label: label, value: binding(key))
     }
 }
 
@@ -98,7 +109,7 @@ private struct NegativeAutoControl: View {
     let onChange: ([String: Double]) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        HStack {
             Toggle(title, isOn: Binding(
                 get: { parameters["auto" + group] == 1 },
                 set: { enabled in
@@ -106,20 +117,18 @@ private struct NegativeAutoControl: View {
                     updated["auto" + group] = enabled ? 1 : 0
                     onChange(updated)
                 }
-            )).toggleStyle(.checkbox)
-            HStack {
-                if let confidence {
-                    Text("Confidence \(Int(confidence * 100))%")
-                        .foregroundStyle(confidence < 0.5 ? .orange : .secondary)
-                } else {
-                    Text("Connect a source to meter").foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Button("Lock") {
-                    if let statistics { onChange(statistics.locking(group, in: parameters)) }
-                }.disabled(statistics == nil || parameters["auto" + group] != 1)
+            ))
+            Spacer(minLength: 0)
+            if let confidence {
+                Text("\(Int(confidence * 100))%")
+                    .monospacedDigit()
+                    .foregroundStyle(confidence < 0.5 ? .orange : .secondary)
+                    .accessibilityLabel("Confidence \(Int(confidence * 100))%")
             }
-        }.font(.caption2)
+            Button("Lock") {
+                if let statistics { onChange(statistics.locking(group, in: parameters)) }
+            }.disabled(statistics == nil || parameters["auto" + group] != 1)
+        }
         .help("Checked: use the automatic estimate. Lock copies it into editable manual values. Uncheck to use your saved manual values.")
     }
 }

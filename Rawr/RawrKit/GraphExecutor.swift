@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Metal
 
@@ -9,6 +10,8 @@ public actor GraphExecutor {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var remainingConsumers: [UUID: Int] = [:]
     private var executionCache: [UUID: [String: ImageData]] = [:]
+    /// Small images of every step from the last execution, keyed by node ID
+    public private(set) var stepThumbnails: [UUID: CGImage] = [:]
 
     public init(context: ProcessingContext) {
         self.context = context
@@ -53,6 +56,7 @@ public actor GraphExecutor {
         defer { release() }
         executionCache.removeAll()
         defer { executionCache.removeAll() }
+        stepThumbnails = [:]
         if let error = nodeGraph.validationError() {
             context.log(error, level: .error)
             return [:]
@@ -177,9 +181,22 @@ public actor GraphExecutor {
 
         // Cache the outputs
         executionCache[node.id] = outputs
+        recordThumbnail(of: node, outputs: outputs)
         context.log("Node execution successful, produced \(outputs.count) outputs")
 
         return outputs
+    }
+
+    /// Keeps a small image of a step. Taken as the step finishes, because its texture is
+    /// released once the last consumer has read it. Exports skip this.
+    private func recordThumbnail(of node: NodeData, outputs: [String: ImageData]) {
+        guard context.logger?.isFullResolutionMode != true,
+              let output = outputs["Output"] ?? outputs["Image"] else { return }
+        // Dust Removal and Preview show the defect mask while it is switched on
+        let mask = node.type == .dustRemoval || node.type == .preview ? output.metadata.dustMaskPreview : nil
+        stepThumbnails[node.id] = NegativeImageIO.boundaryImage(
+            mask ?? output.texture, context: context.linearCIContext, maxDimension: 480
+        )
     }
 
     /// Clear the execution cache (useful when graph changes)

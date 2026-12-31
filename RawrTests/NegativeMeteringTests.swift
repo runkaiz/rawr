@@ -184,7 +184,7 @@ struct NegativeMeteringTests {
         blit.endEncoding(); command.commit(); await command.completed()
         let actual = buffer.contents().assumingMemoryBound(to:SIMD4<Float>.self)[128*256+128]
         let p = fixture()[128*256+128]
-        let expected = max(0,min(1,((-log10(Double(p.x)/0.7)-0.2)/1.2-0.1)/2.9))
+        let expected = pow(max(0,min(1,((-log10(Double(p.x)/0.7)-0.2)/1.2-0.1)/2.9)),2.2)
         #expect(abs(Double(actual.x)-expected) < 1e-5)
         #expect(output.cgImage == nil)
         var locked = automatic
