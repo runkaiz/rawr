@@ -303,3 +303,26 @@ struct NegativeDevelopTests {
 }
 
 private final class NegativeTestBundle {}
+
+extension NegativeDevelopTests {
+    @Test func `Every stock prints a distinct response and monochrome stocks remove casts`() async throws {
+        let pixels: [SIMD4<Float>] = [SIMD4(0.3, 0.12, 0.05, 1), SIMD4(0.15, 0.06, 0.025, 0.5), .zero]
+        let original = try await develop(pixels)
+        var responses = Set<SIMD4<Float>>()
+        for stock in FilmPreset.builtIns {
+            let output = try await develop(pixels, parameters: stock.values)
+            if stock == .neutral { #expect(output == original) }
+            let rgb = output[0]
+            responses.insert(rgb)
+            for c in 0..<3 {
+                #expect(rgb[c] > 0 && rgb[c] < 1)
+                #expect(abs(output[1][c] - rgb[c] / 2) < 1e-6)
+            }
+            #expect(output[1].w == 0.5)
+            #expect(output[2] == .zero)
+            let monochrome = ["HP5 Plus", "T-Max 400", "Acros II 100"].contains(stock.name)
+            #expect((rgb.x == rgb.y && rgb.y == rgb.z) == monochrome)
+        }
+        #expect(responses.count == 9)
+    }
+}

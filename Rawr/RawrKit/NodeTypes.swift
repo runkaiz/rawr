@@ -55,7 +55,14 @@ public struct NodeData: Identifiable, Codable, Equatable, Hashable {
     public var healSpots: [HealSpot] = []
     public var autoCrop: AutoCropSettings?
     public var rollBaseline: RollBaseline?
-    public var parameters: [String: Double] = [:] // Node-specific parameters
+    var filmPresetID: String?
+    public var parameters: [String: Double] = [:] {
+        didSet {
+            if filmPresetID != nil && FilmPreset.snapshot(parameters) != FilmPreset.snapshot(oldValue) {
+                filmPresetID = nil
+            }
+        }
+    }
 
     public init(id: UUID = UUID(), type: NodeType, position: CGPoint) {
         self.id = id
@@ -126,6 +133,7 @@ public struct NodeData: Identifiable, Codable, Equatable, Hashable {
         infraredBookmark = try container.decodeIfPresent(Data.self, forKey: .infraredBookmark)
         healSpots = try container.decodeIfPresent([HealSpot].self, forKey: .healSpots) ?? []
         autoCrop = try container.decodeIfPresent(AutoCropSettings.self, forKey: .autoCrop)
+        filmPresetID = try container.decodeIfPresent(String.self, forKey: .filmPresetID)
         rollBaseline = try container.decodeIfPresent(RollBaseline.self, forKey: .rollBaseline)
         parameters = try container.decodeIfPresent([String: Double].self, forKey: .parameters) ?? [:]
 

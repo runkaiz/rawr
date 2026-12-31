@@ -8,6 +8,7 @@ struct NegativeDevelopParameters {
     float4 print;
     float4 balance;
     float4 slope;
+    float4 color;
 };
 
 struct DevelopMeterResult { float4 base, low, high, offset, slope, quality; };
@@ -54,6 +55,15 @@ kernel void negativeDevelop(texture2d<float, access::read> input [[texture(0)]],
         // for toe/shoulder in [0, .5], and it is identity when both are zero.
         float y = x + x * (1.0f - x) * (p.print.w * x - p.print.z * (1.0f - x));
         positive[c] = precise::pow(clamp(y, 0.0f, 1.0f), printGamma) * alpha;
+    }
+    // Opposing red/blue midtone bends preserve black and white. Saturation
+    // operates on premultiplied linear sRGB, with zero printing exact gray.
+    if (p.color.x != 0.0f && alpha > 0.0f) {
+        positive += float3(p.color.x, 0.0f, -p.color.x) * positive * (1.0f - positive / alpha);
+    }
+    if (p.color.y != 1.0f) {
+        float gray = dot(positive, float3(0.2126f, 0.7152f, 0.0722f));
+        positive = clamp(gray + p.color.y * (positive - gray), 0.0f, alpha);
     }
     output.write(float4(positive, alpha), xy);
 }

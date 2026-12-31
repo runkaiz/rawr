@@ -10,6 +10,26 @@ No film-stock LUT is applied. New nodes use the automatic metering described
 below; uncheck its controls for the manual calibration described here. Existing Inversion documents
 retain their original complement shader and decode path.
 
+## Film presets
+
+Choose **Film** on Negative Develop to set exposure, contrast, toe, shoulder,
+warmth and saturation together. **Neutral** restores the original print defaults.
+Portra 400 and 800 offer softer contrast, Gold 200 adds warmth and saturation,
+CineStill 800T cools the midtones, and SantaColor 100 keeps a gentle curve.
+HP5 Plus, T-Max 400 and Acros II 100 set saturation to zero for monochrome.
+These are independently designed starting points. They make no claim of
+matching a measured film curve or correcting scanner color.
+
+Editing a print slider changes the label to **Custom**. Use **Save print settings**
+to name a reusable print. The library lives in Application Support under
+`RawrKit/FilmPresets.json`. Each flow stores the actual values alongside an
+optional preset ID, so deleting a preset or moving a flow preserves the print.
+Older flows retain their values and default to zero warmth and unit saturation.
+
+Both built-in and saved presets leave film base, density endpoints, neutral
+balance, automatic switches and the roll untouched. Saved frame overrides
+still take priority. Undo a preset selection like any other document edit.
+
 ## Input and output contract
 
 This node requires a source connection, optionally through [Dust Removal](dust-removal.md) and [Auto Crop](auto-crop.md). Its source is decoded at native
@@ -113,7 +133,12 @@ migrate to defaults without replacing existing values.
 The cubic is an endpoint-preserving Hermite curve with slopes 1-toe and
 1-shoulder; for these bounds its derivative is at least .5. Both zero gives
 identity before the print power, preserving a neutral default. It does not model a particular paper.
-Equal normalized channel densities stay equal under every print setting.
+After the print power, warmth in [-1,1] adds warmth × channel × (1 − channel)
+to straight red and subtracts the corresponding term from blue. This preserves
+black and white. Saturation in [0,2] scales the distance from linear sRGB
+luminance (weights 0.2126, 0.7152, 0.0722), clamping the result to [0,1].
+The default skips both operations. Equal normalized densities stay equal
+with zero warmth or zero saturation.
 NaN, negative values and -Inf input become zero transmission; +Inf saturates
 at B; I>B clips to base. Zero/near-zero transmission floors at 1e-6 of B
 (maximum relative density 6). This is a declared numerical floor, not a measured
