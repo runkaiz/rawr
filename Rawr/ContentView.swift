@@ -42,10 +42,7 @@ struct EditorView: View {
     @State private var selectedNodeType: NodeType?
     @State private var showExportDialog = false
     @State private var exportFormat: ExportFormat = .tiff
-
-    var hasPreviewNode: Bool {
-        document.flowDocument?.nodeGraph.nodes.contains(where: { $0.type == .preview }) ?? false
-    }
+    @AppStorage("showLogs") private var showLogs = false
 
     var previewNode: NodeData? {
         document.flowDocument?.nodeGraph.nodes.first(where: { $0.type == .preview })
@@ -75,64 +72,91 @@ struct EditorView: View {
         return hasFolderInput ? "Batch export all images from folder at full resolution" : "Export processed image at full resolution"
     }
 
+    /// The input always shows its photo, even while the flow is unfinished
+    private var thumbnails: [UUID: CGImage] {
+        var thumbnails = rawrKit.nodeThumbnails
+        if let input = document.flowDocument?.nodeGraph.nodes.first(where: { $0.type == .imageInput || $0.type == .folderInput }),
+           input.imageURL != nil, thumbnails[input.id] == nil {
+            thumbnails[input.id] = rawrKit.previewImage
+        }
+        return thumbnails
+    }
+
+    /// The photo's name, and how long the last run took
+    private var subtitle: String {
+        let name = document.flowDocument?.nodeGraph.nodes
+            .first { $0.type == .imageInput || $0.type == .folderInput }?.imageURL?.lastPathComponent
+        let time = isPreviewNodeConnected ? rawrKit.performance.duration.map { "\(Int($0 * 1000)) ms" } : nil
+        return [name, time].compactMap { $0 }.joined(separator: "  ·  ")
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            // Top: Node graph area
-            HSplitView {
-                // Left sidebar: Node palette
+        StageSplit {
+            PreviewSectionView(
+                document: $document,
+                showExportDialog: $showExportDialog,
+                exportFormat: $exportFormat,
+                rawrKit: rawrKit
+            )
+        } graph: {
+            // The graph is where the work happens, so it gets the full width and the larger share
+            VStack(spacing: 0) {
                 NodePaletteView(
                     selectedNodeType: $selectedNodeType,
                     nodes: document.flowDocument?.nodeGraph.nodes ?? []
                 )
 
-                // Center: Node graph canvas
-                NodeGraphView(
-                    nodes: Binding(
-                        get: { document.flowDocument?.nodeGraph.nodes ?? [] },
-                        set: { newNodes in
-                            var updatedDoc = document
-                            let connections = updatedDoc.flowDocument?.nodeGraph.connections ?? []
-                            try? updatedDoc.updateNodeGraph(nodes: newNodes, connections: connections)
-                            document = updatedDoc
+                HStack(spacing: 0) {
+                    NodeGraphView(
+                        nodes: Binding(
+                            get: { document.flowDocument?.nodeGraph.nodes ?? [] },
+                            set: { newNodes in
+                                var updatedDoc = document
+                                let connections = updatedDoc.flowDocument?.nodeGraph.connections ?? []
+                                try? updatedDoc.updateNodeGraph(nodes: newNodes, connections: connections)
+                                document = updatedDoc
+                            }
+                        ),
+                        connections: Binding(
+                            get: { document.flowDocument?.nodeGraph.connections ?? [] },
+                            set: { newConnections in
+                                var updatedDoc = document
+                                let nodes = updatedDoc.flowDocument?.nodeGraph.nodes ?? []
+                                try? updatedDoc.updateNodeGraph(nodes: nodes, connections: newConnections)
+                                document = updatedDoc
+                            }
+                        ),
+                        selectedNodeType: $selectedNodeType,
+                        thumbnails: thumbnails,
+                        onInputNodeDeleted: {
+                            // Clear all cached images and folder scans when input node is deleted
+                            rawrKit.clearSourceImageCache()
+                            rawrKit.clearFolderCache()
+                            // Clear preview images
+                            Task { @MainActor in
+                                rawrKit.previewImage = nil
+                                rawrKit.processedPreviewImage = nil
+                                rawrKit.nodeThumbnails = [:]
+                            }
                         }
-                    ),
-                    connections: Binding(
-                        get: { document.flowDocument?.nodeGraph.connections ?? [] },
-                        set: { newConnections in
-                            var updatedDoc = document
-                            let nodes = updatedDoc.flowDocument?.nodeGraph.nodes ?? []
-                            try? updatedDoc.updateNodeGraph(nodes: nodes, connections: newConnections)
-                            document = updatedDoc
-                        }
-                    ),
-                    selectedNodeType: $selectedNodeType,
-                    onInputNodeDeleted: {
-                        // Clear all cached images and folder scans when input node is deleted
-                        rawrKit.clearSourceImageCache()
-                        rawrKit.clearFolderCache()
-                        // Clear preview images
-                        Task { @MainActor in
-                            rawrKit.previewImage = nil
-                            rawrKit.processedPreviewImage = nil
-                        }
+                    )
+
+                    if showLogs {
+                        LogsView(rawrKit: rawrKit)
                     }
-                )
-            }
-
-            // Bottom: Preview section (only shown when preview node exists)
-            if hasPreviewNode {
-                Divider()
-
-                PreviewSectionView(
-                    document: $document,
-                    showExportDialog: $showExportDialog,
-                    exportFormat: $exportFormat,
-                    rawrKit: rawrKit
-                )
-                .frame(height: 300)
+                }
             }
         }
+        .background(EditorTheme.stage)
+        .preferredColorScheme(.dark)
+        .navigationSubtitle(subtitle)
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $showLogs) {
+                    Label("Logs", systemImage: "list.bullet.rectangle")
+                }
+                .help("Show processing logs")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     showExportDialog = true
@@ -146,6 +170,45 @@ struct EditorView: View {
     }
 }
 
+// MARK: - StageSplit
+
+/// The photo above, the graph below, with a divider to share the height between them.
+private struct StageSplit<Stage: View, Graph: View>: View {
+    @ViewBuilder let stage: Stage
+    @ViewBuilder let graph: Graph
+
+    @AppStorage("graphShare") private var graphShare = 0.58
+
+    var body: some View {
+        GeometryReader { proxy in
+            let height = proxy.size.height
+            let graphHeight = min(height - 200, max(280, height * graphShare)).rounded()
+
+            VStack(spacing: 0) {
+                stage
+                    .frame(height: max(0, height - graphHeight))
+                graph
+                    .frame(height: max(0, graphHeight))
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(EditorTheme.hairline)
+                            .frame(height: 1)
+                            .frame(height: 9)
+                            .contentShape(Rectangle())
+                            .offset(y: -4)
+                            .gesture(
+                                DragGesture(minimumDistance: 1, coordinateSpace: .named("split"))
+                                    .onChanged { graphShare = min(0.8, max(0.3, 1 - $0.location.y / height)) }
+                            )
+                            .onHover { $0 ? NSCursor.resizeUpDown.push() : NSCursor.pop() }
+                            .accessibilityLabel("Resize photo and graph")
+                    }
+            }
+            .coordinateSpace(name: "split")
+        }
+    }
+}
+
 // MARK: - PreviewSectionView
 
 struct PreviewSectionView: View {
@@ -153,7 +216,6 @@ struct PreviewSectionView: View {
     @Binding var showExportDialog: Bool
     @Binding var exportFormat: ExportFormat
     @ObservedObject var rawrKit: RawrKit
-    @AppStorage("showLogs") private var showLogs = true
 
     var imageInputNode: NodeData? {
         document.flowDocument?.nodeGraph.nodes.first(where: { $0.type == .imageInput })
@@ -184,121 +246,27 @@ struct PreviewSectionView: View {
         folderInputNode != nil
     }
 
-    private var imagePreviewsView: some View {
-        HStack(spacing: 0) {
-            beforePreviewView
-            Divider()
-            afterPreviewView
-        }
-        .background(Color(NSColor.textBackgroundColor))
-    }
-
-    private var beforePreviewView: some View {
-        VStack(spacing: 0) {
-            Text("Before")
-                .font(.headline)
-                .padding(8)
-                .frame(maxWidth: .infinity)
-                .background(Color(NSColor.controlBackgroundColor))
-
-            if let previewImage = rawrKit.previewImage {
-                let nsImage = NSImage(cgImage: previewImage, size: NSSize(width: previewImage.width, height: previewImage.height))
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Text("No image loaded")
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    private var afterPreviewView: some View {
-        VStack(spacing: 0) {
-            Text("After")
-                .font(.headline)
-                .padding(8)
-                .frame(maxWidth: .infinity)
-                .background(Color(NSColor.controlBackgroundColor))
-
-            if isPreviewNodeConnected,
-               let processedPreview = rawrKit.processedPreviewImage
-            {
-                let nsImage = NSImage(cgImage: processedPreview, size: NSSize(width: processedPreview.width, height: processedPreview.height))
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Text("No preview available")
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    private var logsView: some View {
-        VStack(spacing: 0) {
-            Text("Logs")
-                .font(.headline)
-                .padding(8)
-                .frame(maxWidth: .infinity)
-                .background(Color(NSColor.controlBackgroundColor))
-
-            logScrollView
-        }
-        .frame(minWidth: 200, idealWidth: 300)
-        .background(Color(NSColor.textBackgroundColor))
-    }
-
-    private var logScrollView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(rawrKit.logs) { log in
-                        logEntryView(log)
-                            .id(log.id)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .onChange(of: rawrKit.logs.count) {
-                if let lastLog = rawrKit.logs.last {
-                    withAnimation {
-                        proxy.scrollTo(lastLog.id, anchor: .bottom)
-                    }
-                }
-            }
-        }
-    }
-
-    private func logEntryView(_ log: LogEntry) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(log.timestamp, style: .time)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundColor(.secondary)
-
-            Text(log.level.emoji)
-                .font(.caption)
-
-            Text(log.message)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundColor(log.level.color)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2)
-    }
-
     var body: some View {
-        HSplitView {
-            imagePreviewsView
-            if showLogs {
-                logsView
+        Group {
+            if rawrKit.previewImage == nil, rawrKit.processedPreviewImage == nil {
+                EmptyStageView(inputNode: inputNode, onStart: startFlow, onSelect: selectSource)
+            } else {
+                CompareView(
+                    before: rawrKit.previewImage,
+                    after: isPreviewNodeConnected ? rawrKit.processedPreviewImage : nil
+                )
             }
         }
-        .background(Color(NSColor.textBackgroundColor))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottomTrailing) {
+            // Quick runs finish before this appears
+            ProgressView()
+                .controlSize(.small)
+                .padding(12)
+                .opacity(rawrKit.isProcessing ? 1 : 0)
+                .animation(rawrKit.isProcessing ? .easeIn(duration: 0.2).delay(0.5) : .none, value: rawrKit.isProcessing)
+        }
+        .background(EditorTheme.stage)
         .onChange(of: showExportDialog) { oldValue, newValue in
             if newValue && isFolderInputMode {
                 // For folder input, show folder picker for batch export
@@ -350,6 +318,26 @@ struct PreviewSectionView: View {
             // Re-execute when any node parameters change (uses Equatable conformance)
             loadImageOrExecuteGraph()
         }
+    }
+
+    private func startFlow(_ flow: StarterFlow) {
+        let graph = flow.makeGraph(spacing: NodeView.width + 28)
+        var updatedDoc = document
+        try? updatedDoc.updateNodeGraph(nodes: graph.nodes, connections: graph.connections)
+        document = updatedDoc
+    }
+
+    private func selectSource(_ url: URL) {
+        guard let graph = document.flowDocument?.nodeGraph,
+              let index = graph.nodes.firstIndex(where: { $0.id == inputNode?.id })
+        else { return }
+
+        var nodes = graph.nodes
+        nodes[index].imageURL = url
+        nodes[index].imageBookmark = RawrKit.createSecurityBookmark(for: url)
+        var updatedDoc = document
+        try? updatedDoc.updateNodeGraph(nodes: nodes, connections: graph.connections)
+        document = updatedDoc
     }
 
     private func defaultExportFilename() -> String {
@@ -504,6 +492,144 @@ struct PreviewSectionView: View {
                 rawrKit.clearProcessedPreview()
             }
         }
+    }
+}
+
+// MARK: - CompareView
+
+/// The photo, with a divider to drag between the original and the result.
+struct CompareView: View {
+    let before: CGImage?
+    let after: CGImage?
+
+    @State private var split: CGFloat = 0.5
+
+    var body: some View {
+        GeometryReader { proxy in
+            if let image = after ?? before {
+                let size = fittedSize(for: image, in: proxy.size)
+
+                ZStack(alignment: .leading) {
+                    photo(image, size)
+
+                    if let before, after != nil {
+                        photo(before, size)
+                            .mask(alignment: .leading) {
+                                Rectangle().frame(width: size.width * split)
+                            }
+
+                        divider(size)
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .overlay(alignment: .topLeading) {
+                    if before != nil, after != nil { label("Before").opacity(split > 0.12 ? 1 : 0) }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if before != nil, after != nil { label("After").opacity(split < 0.88 ? 1 : 0) }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if after == nil { label("No preview available") }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(16)
+    }
+
+    private func photo(_ image: CGImage, _ size: CGSize) -> some View {
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size.width, height: size.height)
+    }
+
+    private func divider(_ size: CGSize) -> some View {
+        Rectangle()
+            .fill(.white)
+            .frame(width: 1.5, height: size.height)
+            .overlay {
+                Circle()
+                    .fill(.white)
+                    .frame(width: 30, height: 30)
+                    .overlay {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.left")
+                            Image(systemName: "chevron.right")
+                        }
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(.black)
+                    }
+                    .shadow(color: .black.opacity(0.4), radius: 4)
+            }
+            .frame(width: 30)
+            .contentShape(Rectangle())
+            .offset(x: size.width * split - 15)
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .named("compare"))
+                    .onChanged { split = min(1, max(0, $0.location.x / size.width)) }
+            )
+            .onHover { $0 ? NSCursor.resizeLeftRight.push() : NSCursor.pop() }
+            .frame(width: size.width, height: size.height, alignment: .leading)
+            .coordinateSpace(name: "compare")
+            .accessibilityElement()
+            .accessibilityLabel("Before and after divider")
+            .accessibilityValue("\(Int(split * 100))%")
+            .accessibilityAdjustableAction { direction in
+                split = min(1, max(0, split + (direction == .increment ? 0.1 : -0.1)))
+            }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 5))
+            .padding(10)
+            .allowsHitTesting(false)
+    }
+
+    private func fittedSize(for image: CGImage, in bounds: CGSize) -> CGSize {
+        let scale = min(bounds.width / CGFloat(image.width), bounds.height / CGFloat(image.height))
+        return CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale)
+    }
+}
+
+// MARK: - LogsView
+
+struct LogsView: View {
+    @ObservedObject var rawrKit: RawrKit
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(rawrKit.logs) { log in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(log.timestamp, style: .time)
+                                .foregroundStyle(.secondary)
+                            Text(log.message)
+                                .foregroundStyle(log.level == .info || log.level == .debug ? Color.primary : log.level.color)
+                                .textSelection(.enabled)
+                        }
+                        .id(log.id)
+                    }
+                }
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+            }
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: rawrKit.logs.count) {
+                if let lastLog = rawrKit.logs.last {
+                    proxy.scrollTo(lastLog.id, anchor: .bottom)
+                }
+            }
+        }
+        .frame(width: 260)
+        .background(EditorTheme.panel)
     }
 }
 

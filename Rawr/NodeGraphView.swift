@@ -6,6 +6,8 @@ struct NodeGraphView: View {
     @Binding var nodes: [NodeData]
     @Binding var connections: [Connection]
     @Binding var selectedNodeType: NodeType?
+    /// The image as it leaves each node
+    var thumbnails: [UUID: CGImage] = [:]
     var onInputNodeDeleted: (() -> Void)?
     @State private var connectingFrom: (nodeId: UUID, output: String)?
     @State private var currentMousePosition: CGPoint = .zero
@@ -23,12 +25,17 @@ struct NodeGraphView: View {
     @State private var currentMouseLocation: CGPoint = .zero
     @State private var gridOffset: CGPoint = .zero
     @State private var isDraggingNode: Bool = false
+    @State private var nodeSizes: [UUID: CGSize] = [:]
+    /// Until the view is moved by hand, it keeps the whole flow framed
+    @State private var hasMovedView: Bool = false
+    @State private var isPointerInside: Bool = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
                 // Background with tap gesture - always fills viewport
-                Color(nsColor: .textBackgroundColor)
+                EditorTheme.canvas
                     .contentShape(Rectangle())
                     .onTapGesture { location in
                         if let nodeType = selectedNodeType {
@@ -47,6 +54,7 @@ struct NodeGraphView: View {
                                 type: nodeType,
                                 position: adjustedLocation
                             )
+                            hasMovedView = hasMovedView || !nodes.isEmpty
                             nodes.append(newNode)
                             selectedNodeType = nil
                         } else {
@@ -59,6 +67,7 @@ struct NodeGraphView: View {
                             .onChanged { value in
                                 // Only pan if we're not connecting nodes
                                 if connectingFrom == nil {
+                                    hasMovedView = true
                                     if dragStart == nil {
                                         dragStart = value.startLocation
                                     }
@@ -80,14 +89,13 @@ struct NodeGraphView: View {
                             }
                     )
 
-                // Dotted grid - outside scaled content, positioned manually
-                ZStack {
-                    GridPattern(size: geometry.size, zoom: 1.0, panOffset: .zero, nodes: nodes)
-                        .frame(width: geometry.size.width * 3, height: geometry.size.height * 3)
-                        .position(x: geometry.size.width / 2 + gridOffset.x, y: geometry.size.height / 2 + gridOffset.y)
-                        .offset(x: panOffset.width / zoomScale, y: panOffset.height / zoomScale)
-                }
-                .scaleEffect(zoomScale, anchor: .center)
+                GridPattern(
+                    offset: CGPoint(
+                        x: gridOffset.x + panOffset.width / zoomScale,
+                        y: gridOffset.y + panOffset.height / zoomScale
+                    ),
+                    zoom: zoomScale
+                )
 
                 // Scaled content layer
                 ZStack {
@@ -100,6 +108,8 @@ struct NodeGraphView: View {
                                 from: fromPos,
                                 to: toPos,
                                 isPreview: false,
+                                color: color(of: connection.fromNodeId),
+                                endColor: color(of: connection.toNodeId),
                                 isHovering: hoveredConnectionId == connection.id,
                                 onTap: {
                                     connections.removeAll { $0.id == connection.id }
@@ -116,26 +126,41 @@ struct NodeGraphView: View {
                             from: fromPos,
                             to: currentMousePosition,
                             isPreview: true,
+                            color: color(of: from.nodeId),
+                            endColor: color(of: from.nodeId),
                             isHovering: false,
                             onTap: nil
                         )
                     }
 
                     // Nodes
+                    let steps = NodeGraph(nodes: nodes, connections: connections).stepNumbers
                     ForEach(nodes) { node in
-                        nodeView(for: node)
+                        nodeView(for: node, step: steps[node.id])
                             .offset(x: gridOffset.x + panOffset.width / zoomScale, y: gridOffset.y + panOffset.height / zoomScale)
                     }
                 }
                 .coordinateSpace(name: "nodeGraph")
                 .scaleEffect(zoomScale, anchor: .center)
+
+                if let nodeType = selectedNodeType, isPointerInside {
+                    placementGhost(nodeType)
+                }
+
+                if nodes.isEmpty, selectedNodeType == nil {
+                    Text("Select a node above, then click here to place it.")
+                        .foregroundStyle(.secondary)
+                        .allowsHitTesting(false)
+                }
             }
+            .overlay(alignment: .bottomTrailing) { zoomControls }
             .gesture(
                 MagnificationGesture()
                     .onChanged { value in
                         if !isZooming {
                             // Start of zoom gesture - lock base scale and anchor
                             isZooming = true
+                            hasMovedView = true
                             baseZoomScale = zoomScale
                             zoomAnchor = currentMouseLocation
                         }
@@ -163,6 +188,7 @@ struct NodeGraphView: View {
             .onContinuousHover { phase in
                 switch phase {
                 case let .active(location):
+                    isPointerInside = true
                     // Track current mouse location for zoom gesture
                     currentMouseLocation = location
                     // Convert viewport coordinates to "nodeGraph" coordinate space for connection lines
@@ -172,6 +198,7 @@ struct NodeGraphView: View {
                         updateHoveredConnection(at: location)
                     }
                 case .ended:
+                    isPointerInside = false
                     hoveredConnectionId = nil
                 }
             }
@@ -187,10 +214,15 @@ struct NodeGraphView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .focusable()
                     .focusEffectDisabled()
+                    .focused($isFocused)
                     .onKeyPress(.escape) {
                         // Cancel connection on Escape key
                         if connectingFrom != nil {
                             connectingFrom = nil
+                            return .handled
+                        }
+                        if selectedNodeType != nil {
+                            selectedNodeType = nil
                             return .handled
                         }
                         return .ignored
@@ -199,45 +231,83 @@ struct NodeGraphView: View {
             .onAppear {
                 viewportSize = geometry.size
                 zoomAnchor = CGPoint(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                gridOffset = .zero
+                frameNodes(minimumZoom: Self.openingZoom)
             }
             .onChange(of: geometry.size) {
                 viewportSize = geometry.size
+                if !hasMovedView { frameNodes(minimumZoom: Self.openingZoom) }
             }
-            .toolbar {
-                ToolbarItemGroup(placement: .automatic) {
-                    Button(action: centerOnNodes) {
-                        Label("Center", systemImage: "scope")
-                    }
-                    .help("Center view on nodes")
-
-                    Button(action: zoomOut) {
-                        Label("Zoom Out", systemImage: "minus.magnifyingglass")
-                    }
-                    .help("Zoom out")
-
-                    Text("\(Int(zoomScale * 100))%")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .frame(minWidth: 45)
-
-                    Button(action: zoomIn) {
-                        Label("Zoom In", systemImage: "plus.magnifyingglass")
-                    }
-                    .help("Zoom in")
-
-                    Button(action: resetZoom) {
-                        Label("Reset Zoom", systemImage: "1.magnifyingglass")
-                    }
-                    .help("Reset zoom to 100%")
-                }
+            .onChange(of: nodeSizes) {
+                if !hasMovedView { frameNodes(minimumZoom: Self.openingZoom) }
             }
+            .onChange(of: selectedNodeType) {
+                // So Escape reaches the graph
+                if selectedNodeType != nil { isFocused = true }
+            }
+            .onChange(of: connectingFrom?.nodeId) {
+                if connectingFrom != nil { isFocused = true }
+            }
+            .clipped()
         }
+    }
+
+    /// Controls for the graph's own view, kept on the graph
+    private var zoomControls: some View {
+        HStack(spacing: 0) {
+            zoomButton("Center", systemImage: "scope", help: "Center view on nodes", action: centerOnNodes)
+            zoomButton("Zoom Out", systemImage: "minus.magnifyingglass", help: "Zoom out", action: zoomOut)
+            Text("\(Int((zoomScale * 100).rounded()))%")
+                .font(.callout)
+                .monospacedDigit()
+                .frame(width: 44)
+            zoomButton("Zoom In", systemImage: "plus.magnifyingglass", help: "Zoom in", action: zoomIn)
+            zoomButton("Reset Zoom", systemImage: "1.magnifyingglass", help: "Reset zoom to 100%", action: resetZoom)
+        }
+        .padding(.horizontal, 4)
+        .background(EditorTheme.film.opacity(0.85), in: Capsule())
+        .overlay(Capsule().strokeBorder(EditorTheme.hairline))
+        .padding(12)
+    }
+
+    private func zoomButton(_ title: String, systemImage: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(help)
+    }
+
+    /// Shows where the chosen node will land
+    private func placementGhost(_ nodeType: NodeType) -> some View {
+        RoundedRectangle(cornerRadius: 7)
+            .fill(nodeType.group.color.opacity(0.1))
+            .strokeBorder(nodeType.group.color.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+            .frame(width: NodeView.width, height: 116)
+            .overlay(alignment: .topLeading) {
+                Label(nodeType.rawValue, systemImage: nodeType.icon)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(nodeType.group.color)
+                    .padding(.horizontal, 14)
+                    .frame(height: NodeView.headerHeight)
+            }
+            .frame(height: 0, alignment: .top)
+            .scaleEffect(zoomScale, anchor: .center)
+            .position(currentMouseLocation)
+            .allowsHitTesting(false)
+    }
+
+    private func color(of nodeId: UUID) -> Color {
+        nodes.first { $0.id == nodeId }?.type.group.color ?? .gray
     }
 
     private func zoomIn() {
         // Set zoom anchor to viewport center for button-based zoom
         zoomAnchor = CGPoint(x: viewportSize.width / 2, y: viewportSize.height / 2)
+        hasMovedView = true
         withAnimation(.easeInOut(duration: 0.2)) {
             zoomScale = min(zoomScale * 1.2, 3.0)
         }
@@ -246,6 +316,7 @@ struct NodeGraphView: View {
     private func zoomOut() {
         // Set zoom anchor to viewport center for button-based zoom
         zoomAnchor = CGPoint(x: viewportSize.width / 2, y: viewportSize.height / 2)
+        hasMovedView = true
         withAnimation(.easeInOut(duration: 0.2)) {
             zoomScale = max(zoomScale / 1.2, 0.25)
         }
@@ -254,6 +325,7 @@ struct NodeGraphView: View {
     private func resetZoom() {
         // Set zoom anchor to viewport center for button-based zoom
         zoomAnchor = CGPoint(x: viewportSize.width / 2, y: viewportSize.height / 2)
+        hasMovedView = true
         withAnimation(.easeInOut(duration: 0.2)) {
             zoomScale = 1.0
         }
@@ -279,31 +351,67 @@ struct NodeGraphView: View {
         )
     }
 
+    /// Below this a node's controls are hard to read, so a long flow opens at its start instead of shrinking further
+    private static let openingZoom: CGFloat = 0.9
+
     private func centerOnNodes() {
-        guard !nodes.isEmpty else { return }
-
-        // Calculate bounding box of all nodes
-        let positions = nodes.map { $0.position }
-        let minX = positions.map { $0.x }.min() ?? 0
-        let maxX = positions.map { $0.x }.max() ?? 0
-        let minY = positions.map { $0.y }.min() ?? 0
-        let maxY = positions.map { $0.y }.max() ?? 0
-
-        // Calculate center of nodes
-        let centerX = (minX + maxX) / 2
-        let centerY = (minY + maxY) / 2
-
-        // Get viewport center
-        let viewportCenterX = viewportSize.width / 2
-        let viewportCenterY = viewportSize.height / 2
-
-        // Move the view (gridOffset) to center nodes in viewport and reset zoom
         withAnimation(.easeInOut(duration: 0.3)) {
-            gridOffset = CGPoint(
-                x: viewportCenterX - centerX,
-                y: viewportCenterY - centerY
-            )
-            zoomScale = 1.0
+            frameNodes(minimumZoom: 0.25)
+        }
+    }
+
+    /// Fills the canvas with the flow, as large as it fits up to 150%
+    private func frameNodes(minimumZoom: CGFloat) {
+        guard !nodes.isEmpty, viewportSize.width > 0, viewportSize.height > 0 else { return }
+
+        let bounds = nodes.reduce(CGRect.null) { bounds, node in
+            let size = nodeSizes[node.id] ?? CGSize(width: NodeView.width, height: 200)
+            return bounds.union(CGRect(
+                x: node.position.x - size.width / 2,
+                y: node.position.y - NodeView.headerHeight / 2,
+                width: size.width,
+                height: size.height
+            ))
+        }
+
+        let margin: CGFloat = 24
+        let fit = min(
+            (viewportSize.width - margin * 2) / bounds.width,
+            (viewportSize.height - margin * 2) / bounds.height
+        )
+        let zoom = max(minimumZoom, min(fit, 1.5))
+
+        // Centered, unless the flow is too long; then its first node sits at the left edge
+        let visibleWidth = (viewportSize.width - margin * 2) / zoom
+        let focusX = bounds.width > visibleWidth ? bounds.minX + visibleWidth / 2 : bounds.midX
+        let visibleHeight = (viewportSize.height - margin * 2) / zoom
+        let focusY = bounds.height > visibleHeight ? bounds.minY + visibleHeight / 2 : bounds.midY
+
+        gridOffset = CGPoint(x: viewportSize.width / 2 - focusX, y: viewportSize.height / 2 - focusY)
+        zoomScale = zoom
+    }
+
+    /// Connects the pending wire, unless that would loop the flow back on itself
+    private func connect(to nodeId: UUID, input: String) {
+        guard let from = connectingFrom else { return }
+        connectingFrom = nil
+
+        // Inputs can only have 1 connection
+        var updated = connections.filter { !($0.toNodeId == nodeId && $0.toInput == input) }
+        guard NodeGraph(nodes: nodes, connections: updated).canConnect(from: from.nodeId, to: nodeId) else { return }
+        updated.append(Connection(fromNodeId: from.nodeId, fromOutput: from.output, toNodeId: nodeId, toInput: input))
+        connections = updated
+    }
+
+    /// Ends a dragged wire on the nearest input, or drops it
+    private func dropWire(at point: CGPoint) {
+        let candidates = inputDotPositions.flatMap { nodeId, inputs in
+            inputs.map { (nodeId: nodeId, input: $0.key, distance: hypot($0.value.x - point.x, $0.value.y - point.y)) }
+        }
+        if let nearest = candidates.min(by: { $0.distance < $1.distance }), nearest.distance < 28 {
+            connect(to: nearest.nodeId, input: nearest.input)
+        } else {
+            connectingFrom = nil
         }
     }
 
@@ -359,28 +467,16 @@ struct NodeGraphView: View {
     }
 
     @ViewBuilder
-    private func nodeView(for node: NodeData) -> some View {
+    private func nodeView(for node: NodeData, step: Int?) -> some View {
         NodeView(
             node: node,
             onConnectOutput: { output in
                 connectingFrom = (node.id, output)
             },
+            onConnectDrag: { currentMousePosition = $0 },
+            onConnectDrop: { dropWire(at: $0) },
             onConnectInput: { input in
-                if let from = connectingFrom {
-                    // Remove any existing connection to this input (inputs can only have 1 connection)
-                    connections.removeAll { connection in
-                        connection.toNodeId == node.id && connection.toInput == input
-                    }
-
-                    let connection = Connection(
-                        fromNodeId: from.nodeId,
-                        fromOutput: from.output,
-                        toNodeId: node.id,
-                        toInput: input
-                    )
-                    connections.append(connection)
-                    connectingFrom = nil
-                }
+                connect(to: node.id, input: input)
             },
             onImageSelect: { url in
                 if let index = nodes.firstIndex(where: { $0.id == node.id }) {
@@ -417,6 +513,7 @@ struct NodeGraphView: View {
             },
             onPositionChange: { newPosition in
                 if let index = nodes.firstIndex(where: { $0.id == node.id }) {
+                    hasMovedView = true
                     nodes[index].position = newPosition
                 }
             },
@@ -428,8 +525,14 @@ struct NodeGraphView: View {
             onDragStateChange: { isDragging in
                 isDraggingNode = isDragging
             },
-            isConnecting: connectingFrom != nil
+            isConnecting: connectingFrom != nil,
+            thumbnail: thumbnails[node.id],
+            step: step
         )
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { nodeSizes[node.id] = $0 }
+        .onDisappear { nodeSizes[node.id] = nil }
+        // Placed by the header, so nodes set side by side line up whatever their height
+        .frame(height: NodeView.headerHeight, alignment: .top)
         .position(node.position)
     }
 }
@@ -440,6 +543,8 @@ struct ConnectionLine: View {
     let from: CGPoint
     let to: CGPoint
     let isPreview: Bool
+    let color: Color
+    let endColor: Color
     let isHovering: Bool
     var onTap: (() -> Void)?
 
@@ -450,6 +555,10 @@ struct ConnectionLine: View {
             let controlPoint2 = CGPoint(x: from.x + (to.x - from.x) / 2, y: to.y)
             path.addCurve(to: to, control1: controlPoint1, control2: controlPoint2)
         }
+    }
+
+    private func unitPoint(_ point: CGPoint, in size: CGSize) -> UnitPoint {
+        UnitPoint(x: point.x / max(size.width, 1), y: point.y / max(size.height, 1))
     }
 
     var body: some View {
@@ -471,10 +580,15 @@ struct ConnectionLine: View {
                 // Visible line
                 curvePath(in: geometry.size)
                     .stroke(
-                        isPreview ? Color.accentColor.opacity(0.5) : (isHovering ? Color.red : Color.accentColor),
+                        LinearGradient(
+                            colors: isHovering ? [.red, .red] : [color, endColor],
+                            startPoint: unitPoint(from, in: geometry.size),
+                            endPoint: unitPoint(to, in: geometry.size)
+                        ),
                         style: StrokeStyle(
-                            lineWidth: isPreview ? 3 : 2,
-                            lineCap: .round
+                            lineWidth: isHovering ? 4 : 3,
+                            lineCap: .round,
+                            dash: isPreview ? [6, 5] : []
                         )
                     )
                     .allowsHitTesting(false)
@@ -488,34 +602,36 @@ struct ConnectionLine: View {
 
 // MARK: - GridPattern
 
-struct GridPattern: View {
-    let size: CGSize
-    let zoom: CGFloat
-    let panOffset: CGSize
-    let nodes: [NodeData]
-    let spacing: CGFloat = 20
-    let dotRadius: CGFloat = 1.5
+/// Dots that move with the graph. Only what is on screen gets drawn.
+struct GridPattern: View, Animatable {
+    var offset: CGPoint
+    var zoom: CGFloat
+
+    var animatableData: AnimatablePair<CGPoint.AnimatableData, CGFloat> {
+        get { AnimatablePair(offset.animatableData, zoom) }
+        set {
+            offset.animatableData = newValue.first
+            zoom = newValue.second
+        }
+    }
 
     var body: some View {
         Canvas { context, size in
-            // Extend grid beyond viewport to account for panning/zooming
-            let margin: CGFloat = 2000
-            let startX = -margin
-            let startY = -margin
-            let endX = size.width + margin
-            let endY = size.height + margin
+            var spacing = 24 * zoom
+            while spacing < 14 { spacing *= 2 }
 
-            let columns = Int((endX - startX) / spacing)
-            let rows = Int((endY - startY) / spacing)
+            let originX = (offset.x - size.width / 2) * zoom + size.width / 2
+            let originY = (offset.y - size.height / 2) * zoom + size.height / 2
+            let startX = originX - (originX / spacing).rounded(.down) * spacing
+            let startY = originY - (originY / spacing).rounded(.down) * spacing
 
-            for col in 0 ... columns {
-                for row in 0 ... rows {
-                    let x = startX + CGFloat(col) * spacing
-                    let y = startY + CGFloat(row) * spacing
-                    let rect = CGRect(x: x - dotRadius, y: y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)
-                    context.fill(Path(ellipseIn: rect), with: .color(.gray.opacity(0.3)))
+            var dots = Path()
+            for x in stride(from: startX, through: size.width, by: spacing) {
+                for y in stride(from: startY, through: size.height, by: spacing) {
+                    dots.addEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
                 }
             }
+            context.fill(dots, with: .color(.white.opacity(0.09)))
         }
         .allowsHitTesting(false)
     }

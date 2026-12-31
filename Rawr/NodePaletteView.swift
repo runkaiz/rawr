@@ -2,67 +2,59 @@ import SwiftUI
 
 // MARK: - NodePaletteView
 
+/// The node library, in one strip above the graph so the graph keeps the full width.
 struct NodePaletteView: View {
     @Binding var selectedNodeType: NodeType?
     var nodes: [NodeData] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Nodes")
-                .font(.headline)
-                .padding()
+        ViewThatFits(in: .horizontal) {
+            strip(itemPadding: 9, groupSpacing: 8)
+            strip(itemPadding: 4, groupSpacing: 3)
+            ScrollView(.horizontal) {
+                strip(itemPadding: 4, groupSpacing: 3)
+            }
+            .scrollIndicators(.never)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 42)
+        .background(EditorTheme.panel)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Nodes")
+    }
 
-            Divider()
-
-            ScrollView {
-                VStack(spacing: 8) {
-                    ForEach(NodeType.allCases, id: \.self) { nodeType in
-                        let isDisabled = isNodeDisabled(nodeType)
-                        NodePaletteItem(
-                            nodeType: nodeType,
-                            isSelected: selectedNodeType == nodeType,
-                            isDisabled: isDisabled
-                        )
-                        .onTapGesture {
-                            if !isDisabled {
-                                if selectedNodeType == nodeType {
-                                    selectedNodeType = nil
-                                } else {
-                                    selectedNodeType = nodeType
-                                }
-                            }
-                        }
+    private func strip(itemPadding: CGFloat, groupSpacing: CGFloat) -> some View {
+        HStack(spacing: 2) {
+            ForEach(NodeGroup.allCases, id: \.self) { group in
+                if group != NodeGroup.allCases.first {
+                    Rectangle()
+                        .fill(EditorTheme.hairline)
+                        .frame(width: 1, height: 18)
+                        .padding(.horizontal, groupSpacing)
+                }
+                ForEach(group.types, id: \.self) { nodeType in
+                    NodePaletteItem(
+                        nodeType: nodeType,
+                        isSelected: selectedNodeType == nodeType,
+                        isDisabled: isNodeDisabled(nodeType),
+                        padding: itemPadding
+                    ) {
+                        selectedNodeType = selectedNodeType == nodeType ? nil : nodeType
                     }
                 }
-                .padding()
             }
-
-            Spacer()
         }
-        .frame(width: 200)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .padding(.horizontal, 10)
     }
 
     private func isNodeDisabled(_ nodeType: NodeType) -> Bool {
         // Check for mutual exclusivity: only one of imageInput or folderInput can exist
-        if nodeType == .imageInput {
-            let hasFolderInput = nodes.contains { $0.type == .folderInput }
-            if hasFolderInput {
-                return true
-            }
-        } else if nodeType == .folderInput {
-            let hasImageInput = nodes.contains { $0.type == .imageInput }
-            if hasImageInput {
-                return true
-            }
-        }
+        if nodeType == .imageInput, nodes.contains(where: { $0.type == .folderInput }) { return true }
+        if nodeType == .folderInput, nodes.contains(where: { $0.type == .imageInput }) { return true }
 
         // Check individual node type limits
-        guard let maxCount = nodeType.maxAllowedCount else {
-            return false
-        }
-        let currentCount = nodes.filter { $0.type == nodeType }.count
-        return currentCount >= maxCount
+        guard let maxCount = nodeType.maxAllowedCount else { return false }
+        return nodes.filter { $0.type == nodeType }.count >= maxCount
     }
 }
 
@@ -72,28 +64,33 @@ struct NodePaletteItem: View {
     let nodeType: NodeType
     let isSelected: Bool
     let isDisabled: Bool
+    let padding: CGFloat
+    let action: () -> Void
+
+    @State private var isHovered = false
 
     var body: some View {
-        HStack {
-            Image(systemName: nodeType.icon)
-                .font(.body)
-                .foregroundColor(isDisabled ? .secondary.opacity(0.4) : .secondary)
-                .frame(width: 20)
-
-            Text(nodeType.rawValue)
-                .font(.body)
-                .foregroundColor(isDisabled ? .secondary.opacity(0.4) : .primary)
-
-            Spacer()
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: nodeType.icon)
+                    .foregroundStyle(isSelected ? .black : nodeType.group.color)
+                Text(nodeType.rawValue)
+                    .foregroundStyle(isSelected ? .black : .primary)
+                    .fixedSize()
+            }
+            .padding(.horizontal, padding)
+            .frame(height: 28)
+            .background(
+                isSelected ? nodeType.group.color : Color.white.opacity(isHovered && !isDisabled ? 0.09 : 0),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
         }
-        .padding(12)
-        .background(isSelected ? Color.accentColor.opacity(0.2) : Color.clear)
-        .cornerRadius(8)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.gray.opacity(0.3), lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .opacity(isDisabled ? 0.5 : 1.0)
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.35 : 1)
+        .onHover { isHovered = $0 }
+        .help(isDisabled ? "This flow already has its input or preview" : "Select, then click the canvas to place it")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

@@ -16,6 +16,7 @@ struct RawrApp: App {
                 .frame(minWidth: 900, minHeight: 700)
                 .navigationTitle("Rawr Editor")
         }
+        .defaultSize(width: 1440, height: 940)
 
         #if os(macOS)
         Settings {

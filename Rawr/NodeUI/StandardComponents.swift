@@ -28,14 +28,14 @@ public struct SliderComponent: NodeUIComponent {
         VStack(spacing: 4) {
             HStack {
                 Text(label)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer()
                 Text(String(format: format, node.parameters[parameterKey] ?? 0.0))
-                    .font(.caption2)
+                    .font(.callout.weight(.medium))
                     .monospacedDigit()
             }
-            Slider(
+            ScaleSlider(
                 value: Binding(
                     get: { node.parameters[parameterKey] ?? 0.0 },
                     set: { newValue in
@@ -44,10 +44,11 @@ public struct SliderComponent: NodeUIComponent {
                         context.onParameterChange(updatedParams)
                     }
                 ),
-                in: range,
-                step: step
+                range: range,
+                step: step,
+                neutral: NodeData(type: node.type, position: .zero).parameters[parameterKey] ?? range.lowerBound,
+                label: label
             )
-            .controlSize(.small)
         }
         .padding(.horizontal, 12)
     }
@@ -77,7 +78,7 @@ private struct ImagePickerView: View {
                 HStack {
                     Image(systemName: node.imageURL == nil ? "photo.badge.plus" : "photo")
                     Text(node.imageURL == nil ? "Select Image" : "Change Image")
-                        .font(.caption2)
+                        .font(.caption)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
@@ -88,7 +89,7 @@ private struct ImagePickerView: View {
 
             if let imageURL = node.imageURL {
                 Text(imageURL.lastPathComponent)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -143,7 +144,7 @@ private struct FolderPickerView: View {
                 HStack {
                     Image(systemName: hasFolderSelected ? "folder" : "folder.badge.plus")
                     Text(hasFolderSelected ? "Change Folder" : "Select Folder")
-                        .font(.caption2)
+                        .font(.caption)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
@@ -155,7 +156,7 @@ private struct FolderPickerView: View {
             // Show folder name if selected
             if let folderURL = resolvedFolderURL {
                 Text(folderURL.lastPathComponent)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -169,11 +170,11 @@ private struct FolderPickerView: View {
                 VStack(spacing: 4) {
                     HStack {
                         Text("Preview Image")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundColor(.secondary)
                         Spacer()
                         Text("\(Int(node.parameters["selectedIndex"] ?? 0.0) + 1) of \(imageCount)")
-                            .font(.caption2)
+                            .font(.caption)
                             .monospacedDigit()
                     }
 
@@ -303,7 +304,7 @@ public struct TextFieldComponent: NodeUIComponent {
     public func build(node: NodeData, context: NodeUIContext) -> some View {
         VStack(spacing: 4) {
             Text(label)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -343,7 +344,7 @@ public struct ToggleComponent: NodeUIComponent {
                 context.onParameterChange(updatedParams)
             }
         ))
-        .font(.caption2)
+        .font(.caption)
         .toggleStyle(.switch)
         .controlSize(.small)
         .padding(.horizontal, 12)
@@ -367,7 +368,7 @@ public struct PickerComponent: NodeUIComponent {
     public func build(node: NodeData, context: NodeUIContext) -> some View {
         VStack(spacing: 4) {
             Text(label)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -384,7 +385,9 @@ public struct PickerComponent: NodeUIComponent {
                 }
             }
             .pickerStyle(.menu)
+            .labelsHidden()
             .controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
     }
@@ -429,9 +432,9 @@ public struct LabelComponent: NodeUIComponent {
             case .caption:
                 Text(text).font(.caption)
             case .caption2:
-                Text(text).font(.caption2)
+                Text(text).font(.caption)
             case .secondary:
-                Text(text).font(.caption2).foregroundColor(.secondary)
+                Text(text).font(.caption).foregroundColor(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

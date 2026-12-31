@@ -20,7 +20,7 @@ struct SettingsView: View {
 }
 
 struct GeneralSettingsView: View {
-    @AppStorage("showLogs") private var showLogs = true
+    @AppStorage("showLogs") private var showLogs = false
 
     var body: some View {
         Form {

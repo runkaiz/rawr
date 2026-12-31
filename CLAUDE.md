@@ -23,13 +23,17 @@ Rawr is a macOS SwiftUI node-based RAW file editor for digital and film photogra
   - `RawrApp.swift`: DocumentGroup entry point (min window: 900x700)
   - `RawrDocument.swift`: FileDocument for `.flow` files
   - `ContentView.swift`: UI presentation and interaction
-  - `NodeGraphView.swift`, `NodeView.swift`: Node editor UI
+  - `NodeGraphView.swift`, `NodeView.swift`: Node editor UI. Nodes are film frames, placed by their header so ports line up
+  - `NodePaletteView.swift`: Node library strip above the graph
+  - `EmptyStageView.swift`: Starter flows and image selection for a document without a photo
+  - `EditorTheme.swift`: Neutral grays, and one color per `NodeGroup`
 
 ### RawrKit API
 
 **Published properties:**
 - `previewImage: CGImage?` - Before image
 - `processedPreviewImage: CGImage?` - After image
+- `nodeThumbnails: [UUID: CGImage]` - Small image of each node's output from the last run
 - `isProcessing: Bool`, `logs: [LogEntry]`, `performance: PerformanceMetrics`
 
 **Key methods:**
@@ -37,6 +41,11 @@ Rawr is a macOS SwiftUI node-based RAW file editor for digital and film photogra
 - `createSecurityBookmark(for: URL) -> Data?` - Static bookmark creator
 - `resolveBookmark(_: Data) -> URL?` - Bookmark resolver
 - `clearGraphCache()`, `clearSourceImageCache()`, `clearProcessedPreview()` - Cache management
+
+**NodeGraph helpers** (`NodeGraph+Flow.swift`):
+- `stepNumbers: [UUID: Int]` - Order of the nodes on the way to the preview
+- `canConnect(from:to:) -> Bool` - False when a connection would loop the flow
+- `StarterFlow` - Ready-wired graphs for a new document
 
 **Main app must NOT:**
 - Directly access files (`NSImage(contentsOf:)`, `Data(contentsOf:)`)
@@ -87,7 +96,7 @@ All image processing uses Metal compute shaders (rgba16Float textures). Shaders 
 2. **Nodes/MyNewProcessor.swift**: Create processor class extending `MetalNodeProcessor`, load shader in `init()`, implement `process()`
 3. **Shaders/MyNewShader.metal**: Create Metal kernel function
 4. **GraphExecutor.defaultProcessors()**: Register processor
-5. **NodeUIFactory.registerDefaultDescriptors()**: Add UI descriptor with `SliderComponent`, `ImagePickerComponent`, or empty descriptor
+5. **NodeUIFactory.registerDefaultDescriptors()**: Add UI descriptor with `SliderComponent` (drawn by `ScaleSlider`), `ImagePickerComponent`, or empty descriptor
 
 **Data flow**: UI calls `executeGraph()` → GraphExecutor traverses from Preview nodes backward → Processors execute with cached results → Images published to UI
 

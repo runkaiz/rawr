@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Metal
 
@@ -123,6 +124,31 @@ public actor GraphExecutor {
         context.log("Node execution successful, produced \(outputs.count) outputs")
 
         return outputs
+    }
+
+    /// Small images of every step from the last execution, keyed by node ID
+    public func stepThumbnails(maxDimension: CGFloat) -> [UUID: CGImage] {
+        executionCache.compactMapValues { outputs in
+            guard let image = outputs.values.first?.cgImage else { return nil }
+
+            let scale = min(1, maxDimension / CGFloat(max(image.width, image.height)))
+            let width = max(1, Int(CGFloat(image.width) * scale))
+            let height = max(1, Int(CGFloat(image.height) * scale))
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let bitmap = CGContext(
+                      data: nil,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: 0,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return nil }
+
+            bitmap.interpolationQuality = .medium
+            bitmap.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return bitmap.makeImage()
+        }
     }
 
     /// Clear the execution cache (useful when graph changes)
