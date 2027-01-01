@@ -49,43 +49,58 @@ kernel void autoCropProjections(texture2d<float, access::read> image [[texture(0
     profiles[(tid.z*2+tid.y)*cropBins+tid.x] = score/96.0f * support/96.0f;
 }
 
+// One boundary per side. Returns -1 when the search band holds no edge at all:
+// the exposure then runs to the canvas edge on that side. Otherwise start at the
+// outermost substantial peak and step inward only across a quiet band (a flat
+// holder rail or rebate), so a scene edge inside the picture cannot replace
+// the frame edge.
+static int cropSide(device const float *p, uint side) {
+    int lo = side == 0 ? 1 : 166, hi = side == 0 ? 89 : 254;
+    float maximum = 0; int strongest = lo;
+    for (int j=lo;j<=hi;++j) if (p[j] > maximum) { maximum = p[j]; strongest = j; }
+    if (maximum < 0.05f) return -1;
+    int step = side == 0 ? 1 : -1, current = -1;
+    for (int j = side == 0 ? lo : hi; j >= lo && j <= hi; j += step) {
+        if (p[j] < maximum*0.45f || p[j] < p[j-1] || p[j] < p[j+1]) continue;
+        if (current < 0) { current = j; continue; }
+        int a = min(current,j), b = max(current,j);
+        if (b-a > 6) {
+            float between = 0;
+            for (int k=a+3;k<b-2;++k) between = max(between,p[k]);
+            if (between >= 0.25f*min(p[current],p[j])) break;
+        }
+        current = j;
+    }
+    return current < 0 ? strongest : current;
+}
+
 // Four edges + score/confidence in 32 bytes per angle; 2080 bytes reach CPU.
 struct CropCandidate { float4 bounds; float4 quality; };
 kernel void autoCropSelect(device const float *profiles [[buffer(0)]],
     device CropCandidate *candidates [[buffer(1)]], uint angle [[thread_position_in_grid]]) {
     if (angle >= cropAngles) return;
-    float4 bounds(0), peaks(0), ratios(0);
+    float4 bounds(0), peaks(1), ratios(100);
+    uint missing = 0; float product = 1;
     for (uint axis=0; axis<2; ++axis) {
         device const float *p = profiles+(angle*2+axis)*cropBins;
         float mean = 0;
         for (uint j=1;j<255;++j) mean += p[j]/254.0f;
         for (uint side=0;side<2;++side) {
-            // Scanner frames can almost fill the canvas. Search their hairline
-            // margins as well as camera borders, while excluding central scene
-            // rectangles from the automatic exposure-boundary search.
-            uint start = side == 0 ? 1 : 166, end = side == 0 ? 90 : 255;
-            float maximum = 0;
-            for (uint j=start;j<end;++j) maximum=max(maximum,p[j]);
-            // Among substantial local peaks, choose the innermost edge of the
-            // central frame. Outer rails may be stronger than the exposure.
-            uint index = start; float best=0;
-            for (uint j=start+1;j<end-1;++j) {
-                if(p[j] < maximum*0.45f || p[j] < p[j-1] || p[j] < p[j+1]) continue;
-                float proximity = side == 0 ? float(j)/256.0f : 1.0f-float(j)/256.0f;
-                float score=proximity+0.03f*p[j];
-                if(score>best) { best=score; index=j; }
-            }
             uint c=axis*2+side;
+            int index = cropSide(p,side);
+            if (index < 0) { bounds[c] = float(side); missing |= 1u<<c; continue; }
             bounds[c]=(float(index)+0.5f)/cropBins;
-            peaks[c]=p[index]; ratios[c]=p[index]/max(mean,0.001f);
+            peaks[c]=p[index]; ratios[c]=p[index]/max(mean,0.001f); product *= p[index];
         }
     }
+    float count = 4.0f-float(popcount(missing));
+    bool pair = (missing & 3u) == 0 || (missing & 12u) == 0;
     float minimum = min(min(peaks.x,peaks.y),min(peaks.z,peaks.w));
     float ratio = min(min(ratios.x,ratios.y),min(ratios.z,ratios.w));
-    float confidence = clamp(minimum/0.20f,0.0f,1.0f)*clamp((ratio-1.5f)/4.0f,0.0f,1.0f);
-    float score = sqrt(max(0.0f,peaks.x*peaks.y))*sqrt(max(0.0f,peaks.z*peaks.w));
-    if((bounds.y-bounds.x)*(bounds.w-bounds.z)<0.12f) { confidence=0; score=0; }
-    candidates[angle] = {bounds,float4(score,confidence,minimum,ratio)};
+    float confidence = clamp(minimum/0.20f,0.0f,1.0f)*clamp((ratio-1.5f)/4.0f,0.0f,1.0f)*pow(0.85f,4.0f-count);
+    float score = count > 0 ? pow(max(product,0.0f),2.0f/count)*count/4.0f : 0;
+    if(count < 2 || !pair || (bounds.y-bounds.x)*(bounds.w-bounds.z)<0.12f) { confidence=0; score=0; }
+    candidates[angle] = {bounds,float4(score,confidence,float(missing),ratio)};
 }
 
 struct CropTransform { float4 rect; float4 rotation; }; // cx,cy,w,h; radians
@@ -110,7 +125,7 @@ kernel void autoCropBorder(texture2d<float, access::read> image [[texture(0)]],
     float2 size(image.get_width(),image.get_height());
     float3 means[4], variances[4]; bool valid[4];
     for (uint side=0;side<4;++side) {
-        float3 sum(0), square(0); uint count=0;
+        float3 sum(0), square(0); uint count=0, dark=0, brighterInside=0;
         for (uint i=0;i<128;++i) {
             float t=(float(i)+0.5f)/128.0f*0.6f-0.3f;
             float2 uv = side<2 ? float2((side==0 ? -1.0f:1.0f)*(cfg.rect.z*0.5f+0.012f),t*cfg.rect.w) :
@@ -118,11 +133,25 @@ kernel void autoCropBorder(texture2d<float, access::read> image [[texture(0)]],
             float2 p=cropPoint(uv+0.5f,cfg.rotation.x,size)+(cfg.rect.xy-0.5f)*size;
             if (any(p<0.5f) || any(p>=size-0.5f)) continue;
             float4 sample=cropSample(image,p);
+            // Only a wide margin can distinguish a holder from a thin black
+            // scanner rim. Probe farther out to clear the edge transition.
+            if (all(p > 0.04f*size) && all(p < 0.96f*size)) {
+                float2 outward = side < 2 ? float2(sign(uv.x), 0) : float2(0, sign(uv.y));
+                // A quiet rebate can also lead into the next exposure.
+                // Its far edge puts bright film inside the proposed crop.
+                float4 inner = cropSample(image, p - outward*0.024f*size);
+                if (cropLuma(inner) > 1.25f*cropLuma(sample)) ++brighterInside;
+                float4 outer = cropSample(image, p + outward*0.015f*size);
+                if (outer.a > 0.99f && cropLuma(outer) < 0.01f) ++dark;
+            }
             float3 v=sample.rgb/max(sample.a,1e-6f);
             if (all(isfinite(v)) && all(v>0.002f) && all(v<0.995f) && sample.a>0.99f) {
                 sum+=v; square+=v*v; ++count;
             }
         }
+        // A nearly black strip immediately outside a strong edge suggests
+        // the holder opening won over a faint exposure boundary.
+        if (dark >= 112 || brighterInside >= 112) { result = float4(0, 0, 0, -1); return; }
         means[side]=sum/max(1u,count);
         variances[side]=max(float3(0),square/max(1u,count)-means[side]*means[side]);
         valid[side]=count>=120 && all(sqrt(variances[side])/max(means[side],0.001f)<0.04f);

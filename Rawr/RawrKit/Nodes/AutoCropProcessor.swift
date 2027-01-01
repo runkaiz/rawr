@@ -82,13 +82,27 @@ actor AutoCropDetector {
         // A small safety inset removes the edge transition and mild light leaks.
         geometry.width = max(0.02, geometry.width - 0.012)
         geometry.height = max(0.02, geometry.height - 0.012)
+        if candidate.quality.z > 0 {
+            // A border-less side sits on the canvas edge; pull the rotated
+            // rectangle inside the scan instead of rejecting the frame.
+            for _ in 0..<8 where !geometry.isValid(width:width,height:height) {
+                geometry.width = max(0.02, geometry.width - 0.004)
+                geometry.height = max(0.02, geometry.height - 0.004)
+            }
+        }
         if !geometry.isValid(width:width,height:height) || abs(degrees)==8 { confidence=0 }
         var result = AutoCropResult(proposal: geometry, applied: geometry, confidence: confidence,
             source: input.metadata.sourceURL, sourceWidth: width, sourceHeight: height,
             gpuSeconds: command.gpuEndTime - command.gpuStartTime)
         if result.accepted {
-            if let border = await borderBase(input, geometry: raw) { result.borderBase = border }
-            if result.borderBase.w < 0.5,
+            if let border = await borderBase(input, geometry: raw) {
+                if border.w < 0 {
+                    result.confidence = 0
+                } else {
+                    result.borderBase = border
+                }
+            }
+            if result.accepted, result.borderBase.w < 0.5,
                let measured = await NegativeMetering(context:context).analyze(input,parameters:["autoBase":1]),
                measured.result.base.w >= 0.5 {
                 result.borderBase = measured.result.base
@@ -147,14 +161,10 @@ public final class AutoCropProcessor: MetalNodeProcessor {
             return nil
         }
         let settings = node.autoCrop ?? AutoCropSettings()
-        if settings.rollSize != nil && !result.accepted {
-            let report = result
-            await MainActor.run { context.logger?.cropResults[node.id] = report }
-            context.log("Auto Crop: uncertain roll frame; review its borders before batch export", level: .error)
-            return nil
-        }
+        let uncertainRollFrame = settings.rollSize != nil && !result.accepted
         let proposal = result.accepted ? result.proposal : CropGeometry()
-        let geometry = settings.geometry(proposal: proposal, source: result.source, sourceWidth: result.sourceWidth, sourceHeight: result.sourceHeight)
+        let geometry = uncertainRollFrame ? CropGeometry() : settings.geometry(
+            proposal: proposal, source: result.source, sourceWidth: result.sourceWidth, sourceHeight: result.sourceHeight)
         result.applied = geometry
         let report = result
         await MainActor.run { context.logger?.cropResults[node.id] = report }
@@ -163,7 +173,10 @@ public final class AutoCropProcessor: MetalNodeProcessor {
             return nil
         }
         if geometry == CropGeometry() {
-            context.log("Auto Crop: low confidence; image retained intact", level: .warning)
+            let message = uncertainRollFrame
+                ? "Auto Crop: uncertain roll frame \(result.source?.lastPathComponent ?? "unknown") retained uncropped"
+                : "Auto Crop: low confidence; image retained intact"
+            context.log(message, level: .warning)
             return ["Output": input]
         }
         var configuration = node

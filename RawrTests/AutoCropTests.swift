@@ -40,7 +40,8 @@ struct AutoCropTests {
     /// Independent CPU fixture construction, using inverse pixel-space affine
     /// coordinates. The detector never receives the ground-truth rectangle.
     private func fixture(_ context: ProcessingContext, degrees: Double = 0, camera: Bool = false,
-                         defects: Bool = true, centerX: Double = 0.5, url: URL? = nil) throws -> ImageData {
+                         defects: Bool = true, sceneLine: Bool = false, faintFrame: Bool = false,
+                         leftEdge: Double = -0.36, centerX: Double = 0.5, url: URL? = nil) throws -> ImageData {
         let w = 640, h = 480
         let a = degrees * .pi / 180
         var pixels = [SIMD4<Float>](repeating: .zero, count: w*h)
@@ -52,9 +53,14 @@ struct AutoCropTests {
                 let u = (cos(a)*px + sin(a)*py)/Double(w)
                 let v = (-sin(a)*px + cos(a)*py)/Double(h)
                 var rgb = SIMD3<Float>(0.8,0.4,0.2)
-                if abs(u)<0.36 && abs(v)<0.29 {
+                if u > leftEdge && u < 0.36 && abs(v)<0.29 {
                     let t = Float(0.16 + 0.30*(u+0.36)/0.72 + 0.05*sin(v*18))
-                    rgb *= t
+                    rgb *= faintFrame ? 0.85 : t
+                    if sceneLine {
+                        // Texture between the border and a stronger scene edge.
+                        if v < -0.25 { rgb *= 0.7 }
+                        if v > -0.21 && v < -0.19 { rgb *= 0.15 }
+                    }
                 } else if abs(u)>0.43 || abs(v)>0.41 {
                     rgb = camera ? SIMD3(repeating: 1) : SIMD3(repeating: 0.006)
                 } else if defects {
@@ -101,8 +107,35 @@ struct AutoCropTests {
         #expect(abs(result.proposal.width - 0.708) < 0.025)
     }
 
-    @Test func `Uniform input has low confidence and bypasses automatic crop`() async throws {
+    @Test func `Off-canvas left border retains the visible rotated frame`() async throws {
         let ctx = try context()
+        let input = try fixture(ctx, degrees: 3, defects: false, leftEdge: -0.6)
+        let result = try #require(await AutoCropDetector(context: ctx).analyze(input))
+        #expect(result.accepted)
+        #expect(result.confidence <= 0.851)
+        #expect(result.proposal.isValid(width: 640, height: 480))
+        #expect(abs(result.proposal.degrees - 3) <= 0.5)
+        #expect(abs(result.proposal.centerX - 0.43) < 0.02)
+        #expect(abs(result.proposal.width - 0.84) < 0.025)
+    }
+
+    @Test func `Strong scene line beyond textured film does not replace the border`() async throws {
+        let ctx = try context()
+        let input = try fixture(ctx, defects: false, sceneLine: true)
+        let result = try #require(await AutoCropDetector(context: ctx).analyze(input))
+        #expect(result.accepted)
+        #expect(abs(result.proposal.height - 0.568) < 0.025)
+        #expect(abs(result.proposal.centerY - 0.5) < 0.015)
+    }
+
+    @Test func `Dark holder alone cannot confirm a faint exposure boundary`() async throws {
+        let ctx = try context()
+        let input = try fixture(ctx, defects: false, faintFrame: true)
+        let result = try #require(await AutoCropDetector(context: ctx).analyze(input))
+        #expect(!result.accepted)
+    }
+
+    private func uniformFixture(_ ctx: ProcessingContext) throws -> ImageData {
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: 128, height: 128, mipmapped: false)
         d.usage = [.shaderRead, .shaderWrite]
         let texture = try #require(ctx.device.makeTexture(descriptor: d))
@@ -110,7 +143,12 @@ struct AutoCropTests {
         pixels.withUnsafeBytes { texture.replace(region: MTLRegionMake2D(0,0,128,128), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 128*16) }
         var metadata = ImageMetadata(width: 128,height: 128)
         metadata.domain = .linearTransmittance
-        let input = ImageData(texture: texture, metadata: metadata)
+        return ImageData(texture: texture, metadata: metadata)
+    }
+
+    @Test func `Uniform input has low confidence and bypasses automatic crop`() async throws {
+        let ctx = try context()
+        let input = try uniformFixture(ctx)
         let result = try #require(await AutoCropDetector(context: ctx).analyze(input))
         #expect(!result.accepted)
         #expect(result.borderBase.w == 0)
@@ -119,7 +157,15 @@ struct AutoCropTests {
         let output = try #require(await processor.process(inputs: ["Input": input], node: node, context: ctx)?["Output"])
         #expect(output.contentID == input.contentID)
         node.autoCrop?.rollSize = CropGeometry(width: 0.7,height: 0.5)
-        #expect(await processor.process(inputs: ["Input": input], node: node, context: ctx) == nil)
+        let kit = RawrKit()
+        ctx.logger = kit
+        let rollOutput = try #require(await processor.process(inputs: ["Input": input], node: node, context: ctx)?["Output"])
+        #expect(rollOutput.contentID == input.contentID)
+        #expect(kit.cropResults[node.id]?.applied == CropGeometry())
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(kit.logs.contains { $0.level == .warning && $0.message.contains("uncropped") })
     }
 
     @Test func `Central scene lines do not masquerade as a tiny film frame`() async throws {
@@ -261,15 +307,15 @@ struct AutoCropTests {
         #expect(error < 0.0002)
     }
 
-    @Test func `Folder batch uses one persisted roll size with per-frame corrections`() async throws {
+    @Test func `Folder batch applies roll corrections and exports uncertain frames uncropped`() async throws {
         let ctx = try context()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CropRollTests-\(UUID())")
         let folder = root.appendingPathComponent("inputs"), exports = root.appendingPathComponent("exports")
         try FileManager.default.createDirectory(at: folder,withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: exports,withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        for (i,angle) in [0.0,3.5].enumerated() {
-            let input = try fixture(ctx,degrees: angle,centerX: i == 0 ? 0.5 : 0.525)
+        for (i,angle) in [0.0,3.5,0.0].enumerated() {
+            let input = try i == 2 ? uniformFixture(ctx) : fixture(ctx,degrees: angle,centerX: i == 0 ? 0.5 : 0.525)
             let image = try #require(NegativeImageIO.boundaryImage(input.texture,context: ctx.linearCIContext))
             let destination = try #require(CGImageDestinationCreateWithURL(folder.appendingPathComponent("frame\(i).tiff") as CFURL,UTType.tiff.identifier as CFString,1,nil))
             CGImageDestinationAddImage(destination,image,nil)
@@ -295,9 +341,13 @@ struct AutoCropTests {
         #expect(abs(result.applied.degrees-result.proposal.degrees-0.25) < 1e-8)
         try #require(await kit.exportFolderBatch(restored,to: exports))
         let urls = try FileManager.default.contentsOfDirectory(at: exports,includingPropertiesForKeys: nil)
-        #expect(urls.count == 2)
+        #expect(urls.count == 3)
         for url in urls {
             let image = try ImageDecoder(context: ctx.ciContext).decode(url: url)
+            if url.deletingPathExtension().lastPathComponent == "frame2_processed" {
+                #expect(image.width == 128 && image.height == 128)
+                continue
+            }
             #expect(image.width == 416)
             #expect(image.height == 240)
         }
