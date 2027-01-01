@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import CoreImage
 import ImageIO
+import Metal
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -161,6 +162,88 @@ struct RawrTests {
     @Test(arguments: [(0.0, 10.0), (-1.0, 10.0), (Double.infinity, 10.0), (Double.nan, 10.0), (16385.0, 1.0), (16384.0, 16384.0)])
     func `Invalid or excessive dimensions are rejected`(size: (Double, Double)) {
         #expect(throws: (any Error).self) { try ImageDecoder.validateDimensions(width: size.0, height: size.1) }
+    }
+
+    @Test(arguments: [ExportFormat.tiff, .png, .jpeg(quality: 0.95)])
+    func `Single export publishes only complete images`(_ format: ExportFormat) async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("source.png")
+        try ordinaryImage(at: input)
+        let output = root.appendingPathComponent("result." + format.fileExtension)
+        let kit = RawrKit()
+        #expect(await kit.exportImage(graph(nil), to: output, format: format) == false)
+        #expect(!FileManager.default.fileExists(atPath: output.path))
+        try #require(await kit.exportImage(graph(input), to: output, format: format))
+        let source = try #require(CGImageSourceCreateWithURL(output as CFURL, nil))
+        #expect(CGImageSourceGetType(source) as String? == format.utType.identifier)
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        #expect(image.width == 64 && image.height == 32)
+        let original = try Data(contentsOf: output)
+        #expect(await kit.exportImage(graph(nil), to: output, format: format) == false)
+        #expect(try Data(contentsOf: output) == original)
+        #expect(await kit.exportImage(graph(input), to: output, format: format))
+    }
+
+    @Test func `Batch progress counts failed decodes separately from skipped frames`() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let output = root.appendingPathComponent("exports")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try ordinaryImage(at: root.appendingPathComponent("good.png"))
+        try Data("invalid".utf8).write(to: root.appendingPathComponent("bad.png"))
+        let kit = RawrKit()
+        var last: BatchProgress?
+        let success = await kit.exportFolderBatch(graph(root, folder: true), to: output, format: .jpeg(quality: 0.95)) {
+            last = $0
+        }
+        #expect(!success)
+        let counts = try #require(last)
+        #expect(counts.succeeded == 1 && counts.failed == 1 && counts.skipped == 0)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: output.path) == ["good_processed.jpg"])
+    }
+
+    @Test func `Cancelling a batch stops workers and preserves completed files`() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let output = root.appendingPathComponent("exports")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        for i in 0..<12 { try ordinaryImage(at: root.appendingPathComponent("\(i).png")) }
+        let kit = RawrKit()
+        var updates: [BatchProgress] = []
+        var task: Task<Bool, Never>?
+        task = Task {
+            await kit.exportFolderBatch(graph(root, folder: true), to: output) { progress in
+                updates.append(progress)
+                if progress.completed == 1 { task?.cancel() }
+            }
+        }
+        #expect(await task?.value == false)
+        let last = try #require(updates.last)
+        #expect(updates.map(\.completed) == Array(0...last.completed))
+        #expect(last.total == 12 && last.skipped > 0 && last.failed == 0)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: output.path).count == last.succeeded)
+        #expect(await kit.executeGraph(graph(root.appendingPathComponent("0.png"))))
+    }
+
+    @Test func `Missing legacy shaders report errors without crashing`() async throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let kit = RawrKit(sharedResources: MetalResources(device: device, library: nil))
+        let context = try #require(kit.processingContext)
+        let processors: [MetalNodeProcessor] = [
+            ExposureProcessor(context: context), GammaProcessor(context: context),
+            InversionProcessor(context: context), DenoiseProcessor(context: context),
+            SharpeningProcessor(context: context), CombinationProcessor(context: context)
+        ]
+        for processor in processors {
+            let node = NodeData(type: processor.nodeType, position: .zero)
+            let result = await processor.process(inputs: [:], node: node, context: context)
+            #expect(result == nil)
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(kit.logs.filter { $0.level == .error && $0.message.contains("compute pipeline") }.count == 6)
     }
 
     @Test func `Batch exports preserve same stems and existing destinations`() async throws {

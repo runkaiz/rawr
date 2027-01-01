@@ -5,19 +5,18 @@ import Metal
 
 /// Adjusts image exposure using Metal compute shader
 public class ExposureProcessor: MetalNodeProcessor {
-    private let pipelineState: MTLComputePipelineState
+    private let pipelineState: MTLComputePipelineState?
 
     public init(context: ProcessingContext) {
-        // Load the Metal shader
-        guard let pipeline = context.resources.pipeline("adjustExposure") else {
-            fatalError("Failed to create exposure compute pipeline")
-        }
-
-        self.pipelineState = pipeline
+        pipelineState = context.resources.pipeline("adjustExposure")
         super.init(nodeType: .exposure)
     }
 
     override public func process(inputs: [String: ImageData], node: NodeData, context: ProcessingContext) async -> [String: ImageData]? {
+        guard let pipelineState else {
+            context.log("Failed to create exposure compute pipeline", level: .error)
+            return nil
+        }
         let stageStart = ProcessInfo.processInfo.systemUptime
         guard let inputData = inputs["Input"] else {
             context.log("No input image for exposure adjustment", level: .error)

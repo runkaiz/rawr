@@ -5,19 +5,18 @@ import Metal
 
 /// Applies advanced sharpening with multiple algorithms using Metal compute shader
 public class SharpeningProcessor: MetalNodeProcessor {
-    private let pipelineState: MTLComputePipelineState
+    private let pipelineState: MTLComputePipelineState?
 
     public init(context: ProcessingContext) {
-        // Load the Metal shader
-        guard let pipeline = context.resources.pipeline("advancedSharpening") else {
-            fatalError("Failed to create sharpening compute pipeline")
-        }
-
-        self.pipelineState = pipeline
+        pipelineState = context.resources.pipeline("advancedSharpening")
         super.init(nodeType: .sharpening)
     }
 
     override public func process(inputs: [String: ImageData], node: NodeData, context: ProcessingContext) async -> [String: ImageData]? {
+        guard let pipelineState else {
+            context.log("Failed to create sharpening compute pipeline", level: .error)
+            return nil
+        }
         let stageStart = ProcessInfo.processInfo.systemUptime
         guard let inputData = inputs["Input"] else {
             context.log("No input image for sharpening", level: .error)

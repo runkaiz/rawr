@@ -5,19 +5,18 @@ import Metal
 
 /// Applies bilateral filter denoising using Metal compute shader
 public class DenoiseProcessor: MetalNodeProcessor {
-    private let pipelineState: MTLComputePipelineState
+    private let pipelineState: MTLComputePipelineState?
 
     public init(context: ProcessingContext) {
-        // Load the Metal shader
-        guard let pipeline = context.resources.pipeline("bilateralDenoise") else {
-            fatalError("Failed to create denoise compute pipeline")
-        }
-
-        self.pipelineState = pipeline
+        pipelineState = context.resources.pipeline("bilateralDenoise")
         super.init(nodeType: .denoise)
     }
 
     override public func process(inputs: [String: ImageData], node: NodeData, context: ProcessingContext) async -> [String: ImageData]? {
+        guard let pipelineState else {
+            context.log("Failed to create denoise compute pipeline", level: .error)
+            return nil
+        }
         let stageStart = ProcessInfo.processInfo.systemUptime
         guard let inputData = inputs["Input"] else {
             context.log("No input image for denoising", level: .error)

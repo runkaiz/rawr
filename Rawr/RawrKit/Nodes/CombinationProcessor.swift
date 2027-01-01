@@ -5,19 +5,18 @@ import Metal
 
 /// Combines two images into one using luminance-based blending
 public class CombinationProcessor: MetalNodeProcessor {
-    private let pipelineState: MTLComputePipelineState
+    private let pipelineState: MTLComputePipelineState?
 
     public init(context: ProcessingContext) {
-        // Load the Metal shader
-        guard let pipeline = context.resources.pipeline("combineImages") else {
-            fatalError("Failed to create combination compute pipeline")
-        }
-
-        self.pipelineState = pipeline
+        pipelineState = context.resources.pipeline("combineImages")
         super.init(nodeType: .combination)
     }
 
     override public func process(inputs: [String: ImageData], node: NodeData, context: ProcessingContext) async -> [String: ImageData]? {
+        guard let pipelineState else {
+            context.log("Failed to create combination compute pipeline", level: .error)
+            return nil
+        }
         let stageStart = ProcessInfo.processInfo.systemUptime
         guard let inputA = inputs["Input A"] else {
             context.log("No Input A for combination", level: .error)

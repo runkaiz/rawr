@@ -647,6 +647,8 @@ public class RawrKit: ObservableObject {
         log("Processed image at full resolution: \(outputData.texture.width)x\(outputData.texture.height)")
 
         // Save the image
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
         return await saveOutput(outputData, to: url, format: format)
     }
 
@@ -655,14 +657,27 @@ public class RawrKit: ObservableObject {
     ///   - nodeGraph: The node graph to execute at full resolution
     ///   - outputFolder: The destination folder to save all processed images
     ///   - format: The image format to export (default: TIFF for lossless quality)
+    ///   - progress: Called after scanning and after each completed frame.
     /// - Returns: True if all exports succeeded, false if any failed
     @MainActor
-    public func exportFolderBatch(_ nodeGraph: NodeGraph, to outputFolder: URL, format: ExportFormat = .tiff) async -> Bool {
-        await enqueue { await self.exportBatch(nodeGraph, to: outputFolder, format: format) }
+    public func exportFolderBatch(_ nodeGraph: NodeGraph, to outputFolder: URL, format: ExportFormat = .tiff,
+                                  progress: @escaping @MainActor (BatchProgress) -> Void = { _ in }) async -> Bool {
+        // enqueue runs on a shared task. Forward cancellation only to this request.
+        let cancellation = Progress(totalUnitCount: 1)
+        return await withTaskCancellationHandler {
+            await enqueue {
+                guard !cancellation.isCancelled else { return false }
+                return await self.exportBatch(nodeGraph, to: outputFolder, format: format,
+                                              cancellation: cancellation, progress: progress)
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
     }
 
     @MainActor
-    private func exportBatch(_ nodeGraph: NodeGraph, to outputFolder: URL, format: ExportFormat) async -> Bool {
+    private func exportBatch(_ nodeGraph: NodeGraph, to outputFolder: URL, format: ExportFormat,
+                             cancellation: Progress, progress: @escaping @MainActor (BatchProgress) -> Void) async -> Bool {
         if let error = nodeGraph.validationError() {
             log(error, level: .error)
             return false
@@ -704,6 +719,10 @@ public class RawrKit: ObservableObject {
             return false
         }
 
+        var status = BatchProgress(total: imageURLs.count)
+        progress(status)
+        guard !cancellation.isCancelled else { return false }
+
         for node in nodeGraph.nodes where node.type == .negativeDevelop {
             if let roll = node.rollBaseline {
                 guard roll.isSupported, roll.frames.count == imageURLs.count,
@@ -739,15 +758,23 @@ public class RawrKit: ObservableObject {
         log("Batch workers: \(workers) (memory bounded)")
         // Each worker streams one frame, exports it, then drops its source/cache.
         // Only pipeline states and the bounded idle resource pool are shared.
-        let results = await withTaskGroup(of: (Int, Int).self) { group in
+        let record: @MainActor (RawrKit, URL, Bool) -> Void = { worker, source, success in
+            if success { status.succeeded += 1 } else { status.failed += 1 }
+            for entry in worker.logs where entry.level == .warning || entry.level == .error {
+                if entry.level == .warning { status.warnings += 1 }
+                self.log("\(source.lastPathComponent): \(entry.message)", level: entry.level)
+            }
+            worker.logs.removeAll()
+            progress(status)
+        }
+        await withTaskGroup(of: Void.self) { group in
             for workerIndex in 0..<workers {
                 group.addTask {
                     let worker = RawrKit(sharedResources: self.processingContext?.resources,
                         trace: self.processingContext?.trace ?? PipelineTrace())
                     worker.isFullResolutionMode = true
-                    var passed = 0, failed = 0
                     for index in stride(from: workerIndex, to: imageURLs.count, by: workers) {
-                        if Task.isCancelled { failed += 1; continue }
+                        if cancellation.isCancelled { break }
                         var graph = nodeGraph
                         if let n = graph.nodes.firstIndex(where: { $0.id == folderInputNode.id }) {
                             graph.nodes[n].type = .imageInput
@@ -756,36 +783,55 @@ public class RawrKit: ObservableObject {
                             graph.nodes[n].parameters = [:]
                         }
                         worker.clearSourceImageCache()
-                        if let result = await worker.graphExecutor?.execute(nodeGraph: graph),
-                           let output = result.first?.value["Output"],
-                           await worker.saveOutput(output, to: destinations[index], format: format, replaceExisting: false) {
-                            passed += 1
-                        } else { failed += 1 }
+                        let result = await worker.graphExecutor?.execute(nodeGraph: graph)
+                        guard !cancellation.isCancelled else { break }
+                        var success = false
+                        if let output = result?.first?.value["Output"] {
+                            success = await worker.saveOutput(output, to: destinations[index], format: format, replaceExisting: false)
+                        }
+                        await record(worker, imageURLs[index], success)
                     }
                     worker.clearSourceImageCache()
-                    return (passed, failed)
                 }
             }
-            var total = (0, 0)
-            for await result in group { total.0 += result.0; total.1 += result.1 }
-            return total
         }
-        let successCount = results.0
-        let failCount = results.1
-
-        log("Batch export completed: \(successCount) succeeded, \(failCount) failed")
-        return failCount == 0
+        log("Batch export: \(status.succeeded) succeeded, \(status.failed) failed, \(status.skipped) skipped")
+        return status.succeeded == status.total
     }
 
     private func saveOutput(_ output: ImageData, to url: URL, format: ExportFormat, replaceExisting: Bool = true) async -> Bool {
+        // A save panel grants only the selected name. Stage on its volume so
+        // rename can publish the complete file atomically, even on external disks.
+        do {
+            let directory = replaceExisting
+                ? try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                              appropriateFor: url, create: true)
+                : url.deletingLastPathComponent()
+            let staged = directory.appendingPathComponent(".rawr-\(UUID()).\(format.fileExtension)")
+            defer { try? FileManager.default.removeItem(at: replaceExisting ? directory : staged) }
+            guard await encodeOutput(output, to: staged, format: format) else { return false }
+            guard try staged.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 > 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            if !replaceExisting {
+                try BatchDestinations.install(temporary: staged, destination: url)
+            } else if rename(staged.path, url.path) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return true
+        } catch {
+            log("Export failed: \(error.localizedDescription)", level: .error)
+            return false
+        }
+    }
+
+    private func encodeOutput(_ output: ImageData, to url: URL, format: ExportFormat) async -> Bool {
         defer { withExtendedLifetime(output) {} }
-        if let image = output.cgImage { return await saveImage(image, to: url, format: format, replaceExisting: replaceExisting) }
+        if let image = output.cgImage { return await saveImage(image, to: url, format: format) }
         guard let context = processingContext,
               let image = CIImage(mtlTexture: output.texture, options: [.colorSpace: NegativeImageIO.colorSpace]) else { return false }
         let start = ProcessInfo.processInfo.systemUptime
         defer { context.trace.record("export", since: start, device: context.device) }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".rawr-\(UUID()).tmp")
-        defer { try? FileManager.default.removeItem(at: temporary) }
         let colorSpace = CGColorSpace(name: CGColorSpace.linearSRGB)!
         do {
             // Render only at the terminal encoding boundary, without an eager
@@ -799,15 +845,13 @@ public class RawrKit: ObservableObject {
                     format: output.metadata.legacyFloatOutput ? .RGBAh : .RGBA16,
                     colorSpace: output.metadata.legacyFloatOutput ? NegativeImageIO.colorSpace : colorSpace,
                     deferred: true) else { return false }
-                return await saveImage(provider, to: url, format: format,
-                    replaceExisting: replaceExisting, recordTiming: false)
+                return await saveImage(provider, to: url, format: format, recordTiming: false)
             case .png:
-                try context.linearCIContext.writePNGRepresentation(of: image, to: temporary, format: .RGBA16, colorSpace: colorSpace, options: [:])
+                try context.linearCIContext.writePNGRepresentation(of: image, to: url, format: .RGBA16, colorSpace: colorSpace, options: [:])
             case .jpeg(let quality):
-                try context.linearCIContext.writeJPEGRepresentation(of: image, to: temporary, colorSpace: colorSpace,
+                try context.linearCIContext.writeJPEGRepresentation(of: image, to: url, colorSpace: colorSpace,
                     options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
             }
-            try installExport(temporary, to: url, replaceExisting: replaceExisting)
             return true
         } catch {
             log("Export failed: \(error.localizedDescription)", level: .error)
@@ -815,25 +859,11 @@ public class RawrKit: ObservableObject {
         }
     }
 
-    private func installExport(_ temporary: URL, to url: URL, replaceExisting: Bool) throws {
-        if replaceExisting {
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
-            } else {
-                try FileManager.default.moveItem(at: temporary, to: url)
-            }
-        } else {
-            try BatchDestinations.install(temporary: temporary, destination: url)
-        }
-    }
-
     private func saveImage(_ image: CGImage, to url: URL, format: ExportFormat,
-                           replaceExisting: Bool = true, recordTiming: Bool = true) async -> Bool {
+                           recordTiming: Bool = true) async -> Bool {
         let stageStart = ProcessInfo.processInfo.systemUptime
         defer { if recordTiming, let device { processingContext?.trace.record("export", since: stageStart, device: device) } }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".rawr-\(UUID().uuidString).tmp")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let destination = CGImageDestinationCreateWithURL(temporary as CFURL, format.utType.identifier as CFString, 1, nil)
+        let destination = CGImageDestinationCreateWithURL(url as CFURL, format.utType.identifier as CFString, 1, nil)
         guard let destination = destination else {
             log("Failed to create image destination", level: .error)
             return false
@@ -858,19 +888,22 @@ public class RawrKit: ObservableObject {
             return false
         }
 
-        do {
-            try installExport(temporary, to: url, replaceExisting: replaceExisting)
-        } catch {
-            log("Failed to install export: \(error.localizedDescription)", level: .error)
-            return false
-        }
-        log("Successfully exported image to: \(url.lastPathComponent)")
         return true
     }
 }
 
+/// Cumulative counts for one batch, including frames still pending at cancellation.
+public struct BatchProgress: Sendable {
+    public let total: Int
+    public fileprivate(set) var succeeded = 0
+    public fileprivate(set) var failed = 0
+    public fileprivate(set) var warnings = 0
+    public var completed: Int { succeeded + failed }
+    public var skipped: Int { total - completed }
+}
+
 /// Export format options
-public enum ExportFormat {
+public enum ExportFormat: Hashable, Sendable {
     case tiff
     case jpeg(quality: CGFloat) // quality: 0.0 to 1.0
     case png

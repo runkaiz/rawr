@@ -8,20 +8,21 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Export Helper
+struct EditorActions {
+    let export: (() -> Void)?
+    let batchExport: (() -> Void)?
+    let toggleLogs: () -> Void
+}
 
-/// Dummy document for file exporter (actual export is handled by RawrKit)
-struct ExportDocument: FileDocument {
-    static var readableContentTypes: [UTType] = [.tiff, .jpeg, .png]
+struct GraphZoomActions {
+    let zoomIn: () -> Void
+    let zoomOut: () -> Void
+    let reset: () -> Void
+}
 
-    init() {}
-
-    init(configuration: ReadConfiguration) throws {}
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        // Return empty file wrapper - actual export is handled by RawrKit
-        return FileWrapper(regularFileWithContents: Data())
-    }
+extension FocusedValues {
+    @Entry var editorActions: EditorActions?
+    @Entry var graphZoom: GraphZoomActions?
 }
 
 // MARK: - ContentView
@@ -40,7 +41,13 @@ struct EditorView: View {
     @Binding var document: RawrDocument
     @StateObject private var rawrKit = RawrKit()
     @State private var selectedNodeType: NodeType?
-    @State private var showExportDialog = false
+    @State private var choosingDestination = false
+    @State private var exportTask: Task<Void, Never>?
+    @State private var batch: BatchProgress?
+    @State private var exportingBatch = false
+    @State private var cancelling = false
+    @State private var errorMessage: String?
+    @State private var summary: String?
     @State private var exportFormat: ExportFormat = .tiff
     @AppStorage("showLogs") private var showLogs = false
 
@@ -58,7 +65,7 @@ struct EditorView: View {
     }
 
     var canExport: Bool {
-        isPreviewNodeConnected
+        isPreviewNodeConnected && !choosingDestination && exportTask == nil
     }
 
     var hasFolderInput: Bool {
@@ -66,7 +73,7 @@ struct EditorView: View {
     }
 
     var exportHelpText: String {
-        if !canExport {
+        if !isPreviewNodeConnected {
             return "Connect nodes to enable export"
         }
         return hasFolderInput ? "Batch export all images from folder at full resolution" : "Export processed image at full resolution"
@@ -94,9 +101,8 @@ struct EditorView: View {
         StageSplit {
             PreviewSectionView(
                 document: $document,
-                showExportDialog: $showExportDialog,
-                exportFormat: $exportFormat,
-                rawrKit: rawrKit
+                rawrKit: rawrKit,
+                updateGraph: updateGraph
             )
         } graph: {
             // The graph is where the work happens, so it gets the full width and the larger share
@@ -111,19 +117,13 @@ struct EditorView: View {
                         nodes: Binding(
                             get: { document.flowDocument?.nodeGraph.nodes ?? [] },
                             set: { newNodes in
-                                var updatedDoc = document
-                                let connections = updatedDoc.flowDocument?.nodeGraph.connections ?? []
-                                try? updatedDoc.updateNodeGraph(nodes: newNodes, connections: connections)
-                                document = updatedDoc
+                                updateGraph(newNodes, document.flowDocument?.nodeGraph.connections ?? [])
                             }
                         ),
                         connections: Binding(
                             get: { document.flowDocument?.nodeGraph.connections ?? [] },
                             set: { newConnections in
-                                var updatedDoc = document
-                                let nodes = updatedDoc.flowDocument?.nodeGraph.nodes ?? []
-                                try? updatedDoc.updateNodeGraph(nodes: nodes, connections: newConnections)
-                                document = updatedDoc
+                                updateGraph(document.flowDocument?.nodeGraph.nodes ?? [], newConnections)
                             }
                         ),
                         selectedNodeType: $selectedNodeType,
@@ -140,11 +140,10 @@ struct EditorView: View {
                                       let index = current.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
                                 var nodes = current.nodes
                                 nodes[index].rollBaseline = baseline
-                                var updated = document
-                                try? updated.updateNodeGraph(nodes: nodes, connections: current.connections)
-                                document = updated
+                                updateGraph(nodes, current.connections)
                             }
                         },
+                        onNodeLimit: { errorMessage = "Flow can only contain one \($0.rawValue) node" },
                         onInputNodeDeleted: {
                             // Clear all cached images and folder scans when input node is deleted
                             rawrKit.clearSourceImageCache()
@@ -167,6 +166,45 @@ struct EditorView: View {
         .background(EditorTheme.stage)
         .preferredColorScheme(.dark)
         .navigationSubtitle(subtitle)
+        .focusedSceneValue(\.editorActions, EditorActions(
+            export: canExport && !hasFolderInput ? chooseDestination : nil,
+            batchExport: canExport && hasFolderInput ? chooseDestination : nil,
+            toggleLogs: { showLogs.toggle() }
+        ))
+        .onReceive(rawrKit.$logs.compactMap { $0.last }) { entry in
+            // Keep the original decode/processor error through cascading graph failures.
+            if entry.level == .error && errorMessage == nil { errorMessage = entry.message }
+        }
+        .onChange(of: document.flowDocument?.nodeGraph.processingRevision) { errorMessage = nil }
+        .onDisappear { exportTask?.cancel() }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                if exportingBatch {
+                    HStack {
+                        if let batch {
+                            ProgressView(value: Double(batch.completed), total: Double(batch.total))
+                            Text("\(batch.completed) of \(batch.total)").monospacedDigit()
+                        } else {
+                            Text("Preparing batch…")
+                            Spacer()
+                        }
+                        Button(cancelling ? "Cancelling…" : "Cancel") {
+                            cancelling = true
+                            exportTask?.cancel()
+                        }
+                        .disabled(cancelling)
+                    }
+                    .padding(10)
+                }
+                if let errorMessage {
+                    banner(errorMessage, icon: "exclamationmark.triangle.fill") { self.errorMessage = nil }
+                }
+                if let summary {
+                    banner(summary, icon: "info.circle") { self.summary = nil }
+                }
+            }
+            .background(EditorTheme.panel)
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Toggle(isOn: $showLogs) {
@@ -175,13 +213,88 @@ struct EditorView: View {
                 .help("Show processing logs")
             }
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showExportDialog = true
-                } label: {
+                Picker("Export Format", selection: $exportFormat) {
+                    Text("TIFF").tag(ExportFormat.tiff)
+                    Text("PNG").tag(ExportFormat.png)
+                    Text("JPEG").tag(ExportFormat.jpeg(quality: 0.95))
+                }
+                .disabled(choosingDestination || exportTask != nil)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button(action: chooseDestination) {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
                 .disabled(!canExport)
                 .help(exportHelpText)
+            }
+        }
+    }
+
+    private func banner(_ message: String, icon: String, dismiss: @escaping () -> Void) -> some View {
+        HStack {
+            Label(message, systemImage: icon)
+            Spacer()
+            Button(action: dismiss) { Image(systemName: "xmark") }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+        }
+        .padding(10)
+    }
+
+    private func updateGraph(_ nodes: [NodeData], _ connections: [Connection]) {
+        do {
+            var updated = document
+            try updated.updateNodeGraph(nodes: nodes, connections: connections)
+            document = updated
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func chooseDestination() {
+        guard canExport, let graph = document.flowDocument?.nodeGraph else { return }
+        let format = exportFormat
+        let folder = hasFolderInput
+        let panel: NSSavePanel
+        if folder {
+            let picker = NSOpenPanel()
+            picker.canChooseFiles = false
+            picker.canChooseDirectories = true
+            picker.canCreateDirectories = true
+            picker.message = "Select output folder for batch export"
+            panel = picker
+        } else {
+            panel = NSSavePanel()
+            panel.allowedContentTypes = [format.utType]
+            let source = graph.nodes.first { $0.type == .imageInput }?.imageURL
+            let stem = source.map { $0.deletingPathExtension().lastPathComponent + "_processed" } ?? "processed"
+            panel.nameFieldStringValue = "\(stem).\(format.fileExtension)"
+        }
+        panel.prompt = "Export"
+        choosingDestination = true
+        panel.begin { response in
+            choosingDestination = false
+            guard response == .OK, let url = panel.url else { return }
+            errorMessage = nil
+            summary = nil
+            batch = nil
+            exportingBatch = folder
+            cancelling = false
+            exportTask = Task { @MainActor in
+                defer {
+                    exportingBatch = false
+                    exportTask = nil
+                }
+                if folder {
+                    let success = await rawrKit.exportFolderBatch(graph, to: url, format: format) { batch = $0 }
+                    let result = success ? "Batch complete" :
+                        (Task.isCancelled ? "Batch cancelled" : "Batch finished with errors")
+                    let counts = batch ?? BatchProgress(total: 0)
+                    summary = "\(result) · \(counts.succeeded) succeeded · \(counts.failed) failed · \(counts.warnings) warnings · \(counts.skipped) skipped"
+                } else {
+                    let success = await rawrKit.exportImage(graph, to: url, format: format)
+                    summary = success ? "Exported \(url.lastPathComponent)" : "Export failed for \(url.lastPathComponent)"
+                }
             }
         }
     }
@@ -230,9 +343,8 @@ private struct StageSplit<Stage: View, Graph: View>: View {
 
 struct PreviewSectionView: View {
     @Binding var document: RawrDocument
-    @Binding var showExportDialog: Bool
-    @Binding var exportFormat: ExportFormat
     @ObservedObject var rawrKit: RawrKit
+    let updateGraph: ([NodeData], [Connection]) -> Void
 
     var imageInputNode: NodeData? {
         document.flowDocument?.nodeGraph.nodes.first(where: { $0.type == .imageInput })
@@ -266,10 +378,6 @@ struct PreviewSectionView: View {
         return crops.count == 1 ? crops.first!.value.applied : CropGeometry()
     }
 
-    var isFolderInputMode: Bool {
-        folderInputNode != nil
-    }
-
     var body: some View {
         Group {
             if rawrKit.previewImage == nil, rawrKit.processedPreviewImage == nil {
@@ -292,29 +400,6 @@ struct PreviewSectionView: View {
                 .animation(rawrKit.isProcessing ? .easeIn(duration: 0.2).delay(0.5) : .none, value: rawrKit.isProcessing)
         }
         .background(EditorTheme.stage)
-        .onChange(of: showExportDialog) { oldValue, newValue in
-            if newValue && isFolderInputMode {
-                // For folder input, show folder picker for batch export
-                showFolderPicker()
-            }
-            // For single image input, fileExporter will handle it
-        }
-        .fileExporter(
-            isPresented: Binding(
-                get: { showExportDialog && !isFolderInputMode },
-                set: { showExportDialog = $0 }
-            ),
-            document: ExportDocument(),
-            contentType: exportFormat.utType,
-            defaultFilename: defaultExportFilename()
-        ) { result in
-            switch result {
-            case .success(let url):
-                exportImage(to: url)
-            case .failure(let error):
-                rawrKit.log("Export cancelled or failed: \(error.localizedDescription)", level: .error)
-            }
-        }
         .onAppear {
             loadImageOrExecuteGraph()
         }
@@ -338,9 +423,7 @@ struct PreviewSectionView: View {
 
     private func startFlow(_ flow: StarterFlow) {
         let graph = flow.makeGraph(spacing: NodeView.width + 28)
-        var updatedDoc = document
-        try? updatedDoc.updateNodeGraph(nodes: graph.nodes, connections: graph.connections)
-        document = updatedDoc
+        updateGraph(graph.nodes, graph.connections)
     }
 
     private func selectSource(_ url: URL) {
@@ -351,70 +434,7 @@ struct PreviewSectionView: View {
         var nodes = graph.nodes
         nodes[index].imageURL = url
         nodes[index].imageBookmark = RawrKit.createSecurityBookmark(for: url)
-        var updatedDoc = document
-        try? updatedDoc.updateNodeGraph(nodes: nodes, connections: graph.connections)
-        document = updatedDoc
-    }
-
-    private func defaultExportFilename() -> String {
-        if let imageURL = inputNode?.imageURL {
-            let baseName = imageURL.deletingPathExtension().lastPathComponent
-            return "\(baseName)_processed.\(exportFormat.fileExtension)"
-        }
-        return "processed.\(exportFormat.fileExtension)"
-    }
-
-    private func exportImage(to url: URL) {
-        guard let nodeGraph = document.flowDocument?.nodeGraph else {
-            rawrKit.log("No node graph available for export", level: .error)
-            return
-        }
-
-        Task {
-            let success = await rawrKit.exportImage(nodeGraph, to: url, format: exportFormat)
-            if success {
-                rawrKit.log("Export completed successfully", level: .info)
-            } else {
-                rawrKit.log("Export failed", level: .error)
-            }
-        }
-    }
-
-    private func showFolderPicker() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.message = "Select output folder for batch export"
-        panel.prompt = "Export"
-
-        panel.begin { response in
-            // Reset the dialog state
-            showExportDialog = false
-
-            if response == .OK, let outputFolder = panel.url {
-                exportFolderBatch(to: outputFolder)
-            } else {
-                rawrKit.log("Batch export cancelled", level: .info)
-            }
-        }
-    }
-
-    private func exportFolderBatch(to outputFolder: URL) {
-        guard let nodeGraph = document.flowDocument?.nodeGraph else {
-            rawrKit.log("No node graph available for batch export", level: .error)
-            return
-        }
-
-        Task {
-            let success = await rawrKit.exportFolderBatch(nodeGraph, to: outputFolder, format: exportFormat)
-            if success {
-                rawrKit.log("Batch export completed successfully", level: .info)
-            } else {
-                rawrKit.log("Batch export completed with errors", level: .warning)
-            }
-        }
+        updateGraph(nodes, graph.connections)
     }
 
     private func loadImageOrExecuteGraph() {
