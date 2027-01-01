@@ -55,7 +55,7 @@ Rawr is a macOS SwiftUI node-based RAW file editor for digital and film photogra
 
 ## Configuration
 
-- **Bundle ID**: `xyz.runkaizhang.Rawr`
+- **Bundle ID**: `xyz.runkaizhang.rawr`
 - **Document Type**: `.flow` files (`xyz.runkaizhang.flow`)
 - **Deployment Target**: macOS 15.4
 - **Testing**: Swift Testing framework
