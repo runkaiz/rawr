@@ -5,19 +5,18 @@ import Metal
 
 /// Inverts image colors using Metal compute shader
 public class InversionProcessor: MetalNodeProcessor {
-    private let pipelineState: MTLComputePipelineState
+    private let pipelineState: MTLComputePipelineState?
 
     public init(context: ProcessingContext) {
-        // Load the Metal shader
-        guard let pipeline = context.resources.pipeline("invertImage") else {
-            fatalError("Failed to create inversion compute pipeline")
-        }
-
-        self.pipelineState = pipeline
+        pipelineState = context.resources.pipeline("invertImage")
         super.init(nodeType: .inversion)
     }
 
     override public func process(inputs: [String: ImageData], node: NodeData, context: ProcessingContext) async -> [String: ImageData]? {
+        guard let pipelineState else {
+            context.log("Failed to create inversion compute pipeline", level: .error)
+            return nil
+        }
         let stageStart = ProcessInfo.processInfo.systemUptime
         guard let inputData = inputs["Input"] else {
             context.log("No input image for inversion", level: .error)

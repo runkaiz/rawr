@@ -17,6 +17,7 @@ struct RawrApp: App {
                 .navigationTitle("Rawr Editor")
         }
         .defaultSize(width: 1440, height: 940)
+        .commands { EditorCommands() }
 
         #if os(macOS)
         Settings {
@@ -46,6 +47,37 @@ struct RawrApp: App {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct EditorCommands: Commands {
+    @FocusedValue(\.editorActions) private var editor
+    @FocusedValue(\.graphZoom) private var graph
+
+    var body: some Commands {
+        CommandGroup(after: .saveItem) {
+            Button("Export…") { editor?.export?() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(editor?.export == nil)
+            Button("Batch Export…") { editor?.batchExport?() }
+                .keyboardShortcut("e", modifiers: [.command, .option, .shift])
+                .disabled(editor?.batchExport == nil)
+        }
+        CommandGroup(after: .toolbar) {
+            Button("Toggle Logs") { editor?.toggleLogs() }
+                .keyboardShortcut("l", modifiers: [.command, .option])
+                .disabled(editor == nil)
+            Divider()
+            Button("Zoom Graph In") { graph?.zoomIn() }
+                .keyboardShortcut("+")
+                .disabled(graph == nil)
+            Button("Zoom Graph Out") { graph?.zoomOut() }
+                .keyboardShortcut("-")
+                .disabled(graph == nil)
+            Button("Reset Graph Zoom") { graph?.reset() }
+                .keyboardShortcut("0")
+                .disabled(graph == nil)
         }
     }
 }

@@ -11,6 +11,7 @@ struct NodeGraphView: View {
     var cropResults: [UUID: AutoCropResult] = [:]
     var negativeStatistics: [UUID: NegativeMeteringResult] = [:]
     var onMeasureRoll: ((UUID) -> Void)? = nil
+    var onNodeLimit: (NodeType) -> Void
     var onInputNodeDeleted: (() -> Void)?
     @State private var connectingFrom: (nodeId: UUID, output: String)?
     @State private var currentMousePosition: CGPoint = .zero
@@ -46,6 +47,7 @@ struct NodeGraphView: View {
                             if let maxCount = nodeType.maxAllowedCount {
                                 let existingCount = nodes.filter { $0.type == nodeType }.count
                                 if existingCount >= maxCount {
+                                    onNodeLimit(nodeType)
                                     selectedNodeType = nil
                                     return
                                 }
@@ -157,6 +159,7 @@ struct NodeGraphView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) { zoomControls }
+            .focusedSceneValue(\.graphZoom, GraphZoomActions(zoomIn: zoomIn, zoomOut: zoomOut, reset: resetZoom))
             .gesture(
                 MagnificationGesture()
                     .onChanged { value in

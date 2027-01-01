@@ -47,9 +47,14 @@ final class MetalResources {
     private(set) var textureAllocations = 0
     private(set) var bufferAllocations = 0
 
-    init(device: MTLDevice, idleByteLimit: Int? = nil) {
+    convenience init(device: MTLDevice, idleByteLimit: Int? = nil) {
+        let library = try? device.makeDefaultLibrary(bundle: Bundle(for: RawrKit.self))
+        self.init(device: device, library: library, idleByteLimit: idleByteLimit)
+    }
+
+    init(device: MTLDevice, library: MTLLibrary?, idleByteLimit: Int? = nil) {
         self.device = device
-        self.library = try? device.makeDefaultLibrary(bundle: Bundle(for: RawrKit.self))
+        self.library = library
         self.idleByteLimit = idleByteLimit ?? min(512 * 1024 * 1024, Int(device.recommendedMaxWorkingSetSize / 4))
     }
 

@@ -5,20 +5,18 @@ import Metal
 
 /// Applies gamma correction using Metal compute shader
 public class GammaProcessor: MetalNodeProcessor {
-    private let pipelineState: MTLComputePipelineState
+    private let pipelineState: MTLComputePipelineState?
 
     public init(context: ProcessingContext) {
-        // Load the Metal shader
-        guard let pipeline = context.resources.pipeline("applyGamma")
-        else {
-            fatalError("Failed to create gamma compute pipeline")
-        }
-
-        pipelineState = pipeline
+        pipelineState = context.resources.pipeline("applyGamma")
         super.init(nodeType: .gamma)
     }
 
     override public func process(inputs: [String: ImageData], node: NodeData, context: ProcessingContext) async -> [String: ImageData]? {
+        guard let pipelineState else {
+            context.log("Failed to create gamma compute pipeline", level: .error)
+            return nil
+        }
         let stageStart = ProcessInfo.processInfo.systemUptime
         guard let inputData = inputs["Input"] else {
             context.log("No input image for gamma correction", level: .error)
